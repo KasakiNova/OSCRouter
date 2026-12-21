@@ -20,6 +20,7 @@
     <PackageReference Include="WPF-UI.Tray" Version="4.3.0" />
     <Using Include="System.IO" />
     <Resource Include="Router.ico" />
+    <Resource Include="LICENCE" />
     <InternalsVisibleTo Include="Checks" Condition="'$(OscRouterTestBuild)' == 'true' And '$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
 </Project>
