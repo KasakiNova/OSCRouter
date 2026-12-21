@@ -30,6 +30,33 @@ public sealed class ProtocolChecks
     }
 
     [TestMethod]
+    public void OverflowEvictsOneCommittedPathWithoutChangingMessages()
+    {
+        var osc = new Osc();
+        var packets = Enumerable.Range(0, Osc.CachedPaths + 1).Select(i => Packet($"/p/{i}", i)).ToArray();
+        var full = Bundle(1, packets[..^1]);
+        List<Message> initial = [], current = [];
+        Assert.IsTrue(osc.Parse(full, initial));
+        Assert.IsFalse(osc.Parse(Bundle(1, packets[^1], [1, 2, 3, 4]), current));
+        Assert.IsTrue(osc.Parse(full, current));
+        for (int i = 0; i < initial.Count; i++) Assert.AreSame(initial[i].Path, current[i].Path);
+
+        Assert.IsTrue(osc.Parse(packets[^1], []));
+        current.Clear();
+        Assert.IsTrue(osc.Parse(full, current));
+        CollectionAssert.AreEqual(initial, current);
+        Assert.AreEqual(1, initial.Where((m, i) => !ReferenceEquals(m.Path, current[i].Path)).Count());
+        for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < packets.Length; i++)
+        {
+            current.Clear();
+            Assert.IsTrue(osc.Parse(packets[i], current));
+            int end = packets[i].Length;
+            Assert.AreEqual(new Message($"/p/{i}", end - 8, end), current.Single());
+        }
+    }
+
+    [TestMethod]
     public void ConcretePathsHaveOnePolicyAcrossMessagesRulesAndTrust()
     {
         var osc = new Osc();
@@ -82,7 +109,7 @@ public sealed class ProtocolChecks
         var random = new Random(1701);
         var seed = Bundle(1, Packet("/a", 1), Bundle(2, Packet("/b", 2)));
         List<Message> messages = [];
-        for (int i = 0; i < 1000; i++)
+        for (int i = 0; i < 10_000; i++)
         {
             var packet = seed.ToArray();
             if (i % 2 == 0) random.NextBytes(packet);
@@ -146,6 +173,93 @@ public sealed class ProtocolChecks
     }
 
     [TestMethod]
+    public void LocalCopyAddressesKeepTheirScopedRulesInEitherOrder()
+    {
+        var network = new LocalNetwork([(IPAddress.Parse("192.0.2.1"), 24), (IPAddress.Parse("192.0.2.2"), 24)]);
+        Rule[] rules = [new(9100, Match.精确, "/a", new("localhost", 9200)),
+            new(9101, Match.精确, "/b", new("192.0.2.1", 9200)), new(9100, Match.精确, "/c", new("192.0.2.2", 9200))];
+        var config = Config() with { Inputs = [new(9100), new(9101)] };
+        foreach (var order in new[] { rules, Enumerable.Reverse(rules).ToArray() })
+        {
+            var routes = new Routes(config with { Copies = order }, network);
+            Assert.HasCount(3, routes.Copies);
+            foreach (var rule in rules)
+            {
+                var destination = routes.Copies.Single(c => c.Rules.Any(r => r.Port == rule.InputPort && r.Matches(rule.Path)));
+                Assert.AreEqual(rule.Output.Resolve(config.Inputs, network).Serialize(), destination.Address);
+            }
+        }
+        foreach (int port in new[] { 9000, 9100 })
+            Assert.Throws<ArgumentException>(() => new Routes(config with
+                { Copies = [rules[1] with { Output = new("192.0.2.1", port) }] }, network));
+    }
+
+    [TestMethod]
+    public void OnlySubnetBoundariesAreReserved()
+    {
+        var network = new LocalNetwork([(IPAddress.Parse("192.0.2.1"), 25), (IPAddress.Parse("192.0.2.129"), 25),
+            (IPAddress.Parse("10.1.2.1"), 16), (IPAddress.Parse("198.51.100.0"), 31), (IPAddress.Parse("203.0.113.0"), 32)]);
+        foreach (string ip in new[] { "127.0.0.0", "192.0.2.0", "192.0.2.127", "192.0.2.128", "192.0.2.255",
+            "10.1.0.0", "10.1.255.255" })
+            Assert.Throws<ArgumentException>(() => new Target(ip, 9000).Resolve([], network));
+        foreach (string ip in new[] { "10.1.2.0", "10.1.2.255", "198.51.100.0", "198.51.100.1", "203.0.113.0" })
+            Assert.AreEqual(ip, new Target(ip, 9000).Resolve([], network).Address.ToString());
+    }
+
+    [TestMethod]
+    public void ExplicitLocalUnicastWinsOverAnOverlappingSubnetBoundary()
+    {
+        var network = new LocalNetwork([(IPAddress.Parse("10.1.2.0"), 32), (IPAddress.Parse("10.1.2.1"), 24),
+            (IPAddress.Parse("10.1.3.1"), 24), (IPAddress.Parse("10.1.3.255"), 31),
+            (IPAddress.Parse("127.0.0.0"), 32), (IPAddress.Parse("127.255.255.255"), 32)]);
+        foreach (var host in new[] { "10.1.2.0", "10.1.3.255" })
+        {
+            var target = new Target(host, 9100);
+            Assert.AreEqual(host, target.Resolve([], network).Address.ToString());
+            Assert.Throws<ArgumentException>(() => target.Resolve([new(9100)], network));
+        }
+        foreach (var host in new[] { "10.1.2.255", "10.1.3.0", "127.0.0.0", "127.255.255.255" })
+            Assert.Throws<ArgumentException>(() => new Target(host, 9100).Resolve([], network));
+    }
+
+    [TestMethod]
+    public void TrustAndRetryReuseCompiledRoutesButStillValidateChanges()
+    {
+        var network = new LocalNetwork([]);
+        var rule = new Rule(9100, Match.通配, "/a/*", new("192.0.2.7", 9200));
+        var config = Config() with { Copies = [rule] };
+        var routes = new Routes(config, network);
+        var trusted = config with { Trusted = new() { ["/a/x"] = 9100 } };
+        var updated = routes.Update(trusted, network);
+        Assert.AreSame(trusted, updated.Settings);
+        Assert.IsEmpty(routes.Settings.Trusted);
+        Assert.AreSame(routes.Main, updated.Main);
+        Assert.AreSame(routes.Copies, updated.Copies);
+        Assert.AreSame(updated.Copies, updated.Update(trusted, network).Copies);
+        Assert.Throws<ArgumentException>(() => updated.Update(trusted with { Trusted = new() { ["bad"] = 9100 } }, network));
+        Assert.Throws<ArgumentException>(() => updated.Update(trusted with { Trusted = new() { ["/a/x"] = 9101 } }, network));
+
+        Assert.Throws<ArgumentException>(() => updated.Update(trusted with { Inputs = [new(9101)] }, network));
+        Assert.Throws<ArgumentException>(() => updated.Update(trusted with { Main = rule.Output }, network));
+        var changed = updated.Update(trusted with { Copies = [rule with { Path = "/b/*" }] }, network);
+        var matches = changed.Copies.Single().Rules.Single().Matches;
+        Assert.IsTrue(matches("/b/x"));
+        Assert.IsFalse(matches("/a/x"));
+        var newNetwork = new LocalNetwork([(IPAddress.Parse("192.0.2.6"), 30)]);
+        Assert.Throws<ArgumentException>(() => updated.Update(trusted, newNetwork));
+        var defaults = Config();
+        Assert.AreNotSame(network, new Routes(defaults, network).Update(defaults, null).Network);
+    }
+
+    [TestMethod]
+    public void OnlyWriteProtectionAllowsPortableIoFallback()
+    {
+        Assert.IsTrue(ConfigLocation.IsWriteProtected(new IOException("write protected", unchecked((int)0x80070013))));
+        foreach (uint code in new[] { 0x8007001Eu, 0x80070070u, 0x80070020u, 0x80130013u })
+            Assert.IsFalse(ConfigLocation.IsWriteProtected(new IOException("other error", unchecked((int)code))));
+    }
+
+    [TestMethod]
     public void AbortedReplacementPreservesOriginalAndRemovesStagedFile()
     {
         var directory = NewTestDirectory();
@@ -187,6 +301,61 @@ public sealed class ProtocolChecks
             }
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    public void RulesCompareExtensionValuesAndPreserveDistinctMetadata()
+    {
+        const string rule = """
+            {"InputPort":0,"Mode":0,"Path":"/a","Meta":{"a":1,"b":[true,null]},
+             "Output":{"Host":"127.0.0.1","Port":9200,"More":{"name":"x","v":2}}}
+            """;
+        var equivalent = rule.Replace("\"a\":1,\"b\":[true,null]", "\"b\":[true,null],\"a\":1.0")
+            .Replace("\"name\":\"x\",\"v\":2", "\"v\":2,\"name\":\"x\"");
+        var differentRule = rule.Replace("true", "false");
+        var differentOutput = rule.Replace("\"x\"", "\"y\"");
+        var directory = NewTestDirectory();
+        string file = Path.Combine(directory.FullName, "config.json");
+        try
+        {
+            File.WriteAllText(file, $$"""
+                {"Inputs":[{"Port":9100}],"Main":{"Host":"127.0.0.1","Port":9000},"Trusted":{},
+                 "Copies":[{{rule}},{{equivalent}},{{differentRule}},{{differentOutput}}]}
+                """);
+            var loaded = Settings.Load(file);
+            Assert.HasCount(3, loaded.Copies);
+            loaded.Save(file);
+            var saved = Settings.Load(file).Copies;
+            Assert.HasCount(3, saved);
+            Assert.IsTrue(Settings.SameRule(loaded.Copies[0], saved[0]));
+            Assert.IsTrue(saved[0].Extra!["Meta"].GetProperty("b")[0].GetBoolean());
+            Assert.IsFalse(saved[1].Extra!["Meta"].GetProperty("b")[0].GetBoolean());
+            Assert.AreEqual("y", saved[2].Output.Extra!["More"].GetProperty("name").GetString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [TestMethod]
+    public void MalformedVersionsRequireConsentButFutureIntegersCannotBeReset()
+    {
+        var directory = NewTestDirectory();
+        var location = new ConfigLocation(Path.Combine(directory.FullName, "router.json"));
+        try
+        {
+            foreach (var version in new[] { "\"abc\"", "null", "true", "1.5" })
+            {
+                var json = $$"""{"SchemaVersion":{{version}}}""";
+                File.WriteAllText(location.FileName, json);
+                Assert.Throws<JsonException>(() => Settings.Load(location.FileName));
+                Assert.IsNull(location.OpenRouter(_ => false));
+                Assert.AreEqual(json, File.ReadAllText(location.FileName));
+            }
+            const string future = """{"SchemaVersion":123456789012345678901234567890}""";
+            File.WriteAllText(location.FileName, future);
+            Assert.ThrowsExactly<NotSupportedException>(() => location.OpenRouter(_ => true));
+            Assert.AreEqual(future, File.ReadAllText(location.FileName));
+        }
+        finally { directory.Delete(true); }
     }
 
     [TestMethod]

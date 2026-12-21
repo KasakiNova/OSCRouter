@@ -22,24 +22,35 @@ record Input(int Port, bool Lan = false, bool ForwardToMain = true)
 sealed class LocalNetwork
 {
     readonly HashSet<uint> local = [];
-    readonly HashSet<uint> broadcasts = [0x7fffffff];
+    readonly HashSet<uint> reserved = [];
 
-    public LocalNetwork()
+    public LocalNetwork() : this(Addresses()) { }
+
+    static IEnumerable<(IPAddress, int)> Addresses()
     {
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
         foreach (var item in nic.GetIPProperties().UnicastAddresses)
+            if (item.Address.AddressFamily == AddressFamily.InterNetwork)
+                yield return (item.Address, item.PrefixLength);
+    }
+
+    internal LocalNetwork(IEnumerable<(IPAddress Address, int PrefixLength)> addresses)
+    {
+        foreach (var (ip, prefix) in addresses)
         {
-            if (item.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-            uint address = BinaryPrimitives.ReadUInt32BigEndian(item.Address.GetAddressBytes());
+            uint address = BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes());
             local.Add(address);
-            if (item.PrefixLength is > 0 and < 31)
-                broadcasts.Add(address | (uint.MaxValue >> item.PrefixLength));
+            if (prefix is <= 0 or >= 31) continue;
+            uint hosts = uint.MaxValue >> prefix;
+            reserved.Add(address & ~hosts);
+            reserved.Add(address | hosts);
         }
     }
 
     // Same big-endian numbering as the IPv4 field in SocketAddress.
     public bool IsLocal(uint ip) => ip >> 24 == 127 || local.Contains(ip);
-    public bool IsUnicast(uint ip) => (ip >> 24) is > 0 and < 224 && !broadcasts.Contains(ip);
+    public bool IsUnicast(uint ip) => (ip >> 24) is > 0 and < 224 && ip is not (0x7f000000 or 0x7fffffff) &&
+        (!reserved.Contains(ip) || local.Contains(ip));
     public bool IsLocal(IPAddress ip) => IsLocal(BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes()));
     public bool IsUnicast(IPAddress ip) => IsUnicast(BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes()));
 }
@@ -113,6 +124,27 @@ record Settings(Input[] Inputs, Target Main, Rule[] Copies, Dictionary<string, i
         AllowDuplicateProperties = false
     };
 
+    static bool SameExtra(Dictionary<string, JsonElement>? a, Dictionary<string, JsonElement>? b)
+    {
+        if (a == b) return true;
+        if ((a?.Count ?? 0) != (b?.Count ?? 0)) return false;
+        if (a == null) return true;
+        foreach (var (key, value) in a)
+            if (!b!.TryGetValue(key, out var other) || !JsonElement.DeepEquals(value, other)) return false;
+        return true;
+    }
+
+    public static bool SameRule(Rule? a, Rule? b) => ReferenceEquals(a, b) ||
+        (a != null && b != null && a.InputPort == b.InputPort && a.Mode == b.Mode && a.Path == b.Path &&
+         a.Output.Host == b.Output.Host && a.Output.Port == b.Output.Port &&
+         SameExtra(a.Extra, b.Extra) && SameExtra(a.Output.Extra, b.Output.Extra));
+
+    static readonly EqualityComparer<Rule> RuleComparer = EqualityComparer<Rule>.Create(SameRule,
+        r => HashCode.Combine(r.InputPort, r.Mode, r.Path, r.Output.Host, r.Output.Port));
+
+    public static Rule[] DeduplicateRules(Rule[] rules) =>
+        rules.Length < 2 ? rules : rules.Distinct(RuleComparer).ToArray();
+
     public static Settings Load(string file)
     {
         string json;
@@ -122,12 +154,20 @@ record Settings(Input[] Inputs, Target Main, Rule[] Copies, Dictionary<string, i
         using var document = JsonDocument.Parse(json, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object) throw new JsonException("配置必须是 JSON 对象。");
-        if (root.TryGetProperty(nameof(SchemaVersion), out var version) &&
-            (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number != CurrentVersion))
-            throw new NotSupportedException("不支持此配置版本，请使用对应版本的 OSC 路由器。");
+        if (root.TryGetProperty(nameof(SchemaVersion), out var version))
+        {
+            if (version.ValueKind != JsonValueKind.Number)
+                throw new JsonException("配置版本必须是整数。");
+            bool fits = version.TryGetInt32(out var number);
+            if (!fits && version.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0)
+                throw new JsonException("配置版本必须是整数。");
+            if (!fits || number != CurrentVersion)
+                throw new NotSupportedException("不支持此配置版本，请使用对应版本的 OSC 路由器。");
+        }
 
         var settings = root.Deserialize<Settings>(Json) ?? throw new JsonException("配置为空。");
-        return settings.Copies.Length < 2 ? settings : settings with { Copies = settings.Copies.Distinct().ToArray() };
+        var copies = DeduplicateRules(settings.Copies);
+        return copies == settings.Copies ? settings : settings with { Copies = copies };
     }
 
     public void Save(string file, Action? beforeReplace = null)
@@ -153,12 +193,39 @@ record Settings(Input[] Inputs, Target Main, Rule[] Copies, Dictionary<string, i
     }
 }
 
-sealed class Routes
+sealed record Routes
 {
     public readonly LocalNetwork Network;
-    public readonly Settings Settings;
+    public Settings Settings { get; private init; }
     public readonly SocketAddress Main;
     public readonly (SocketAddress Address, (int Port, Func<string, bool> Matches)[] Rules)[] Copies;
+
+    public Routes WithPreferences(bool? darkMode, bool closeToTray, bool useGpuRendering) => this with
+    {
+        Settings = Settings with { DarkMode = darkMode, CloseToTray = closeToTray, UseGpuRendering = useGpuRendering }
+    };
+
+    public Routes Update(Settings settings, LocalNetwork? network)
+    {
+        // Published settings collections are replaced, never edited in place.
+        if (network != Network || settings.Inputs != Settings.Inputs || settings.Copies != Settings.Copies ||
+            settings.Main != Settings.Main)
+            return new Routes(settings, network);
+        if (settings.Trusted != Settings.Trusted) ValidateTrust(settings);
+        return ReferenceEquals(settings, Settings) ? this : this with { Settings = settings };
+    }
+
+    static void ValidateTrust(Settings settings)
+    {
+        foreach (var (path, port) in settings.Trusted)
+        {
+            bool found = false;
+            foreach (var input in settings.Inputs)
+                if (input.Port == port) { found = true; break; }
+            if (!found || !Osc.ValidPath(path))
+                throw new ArgumentException("信任设置指向不存在的入口，或路径无效。");
+        }
+    }
 
     public Routes(Settings settings, LocalNetwork? network = null)
     {
@@ -167,20 +234,21 @@ sealed class Routes
         if (inputs.Any(i => i == null || i.Port is < 1 or > 65535) ||
             inputs.DistinctBy(i => i.Port).Count() != inputs.Length)
             throw new ArgumentException("监听端口须为 1–65535，且不能重复。");
-        bool Missing(int port) => !inputs.Any(i => i.Port == port);
-        if (settings.Trusted.Any(t => !Osc.ValidPath(t.Key) || Missing(t.Value)) ||
-            settings.Copies.Any(r => r == null || (r.InputPort != 0 && Missing(r.InputPort))))
-            throw new ArgumentException("规则或信任设置指向不存在的入口，或路径无效。");
+        ValidateTrust(settings);
+        if (settings.Copies.Any(r => r == null || (r.InputPort != 0 && !inputs.Any(i => i.Port == r.InputPort))))
+            throw new ArgumentException("规则指向不存在的入口。");
         Network = network ?? new LocalNetwork();
-        (IPAddress, int) Key(IPEndPoint ep) => (Network.IsLocal(ep.Address) ? IPAddress.Loopback : ep.Address, ep.Port);
         var main = settings.Main.Resolve(inputs, Network);
         Main = main.Serialize();
-        var mainKey = Key(main);
+        // Only loopback aliases share a delivery address; the main-output guard covers all local addresses.
         Copies = settings.Copies.Select(r => (Rule: r, Endpoint: r.Output.Resolve(inputs, Network)))
-            .GroupBy(item => Key(item.Endpoint)).Select(g =>
+            .GroupBy(item => (IPAddress.IsLoopback(item.Endpoint.Address) ? IPAddress.Loopback : item.Endpoint.Address, item.Endpoint.Port))
+            .Select(g =>
             {
-                if (g.Key.Equals(mainKey)) throw new ArgumentException("VRChat 已收到主路消息，请选择不同的复制目标。");
-                return (g.First().Endpoint.Serialize(), g.Select(item => (item.Rule.InputPort, item.Rule.Compile())).ToArray());
+                var ep = g.First().Endpoint;
+                if (ep.Port == main.Port && (ep.Address.Equals(main.Address) || Network.IsLocal(ep.Address) && Network.IsLocal(main.Address)))
+                    throw new ArgumentException("VRChat 已收到主路消息，请选择不同的复制目标。");
+                return (ep.Serialize(), g.Select(item => (item.Rule.InputPort, item.Rule.Compile())).ToArray());
             }).ToArray();
     }
 }

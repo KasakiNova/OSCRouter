@@ -133,7 +133,7 @@ static partial class Checks
             $"\n{output.Result}\n{errors.Result}");
     }
 
-    static void InitializeWpf()
+    internal static void InitializeWpf()
     {
         _ = new Application
         {

@@ -175,10 +175,10 @@ static partial class Checks
         var directory = NewTestDirectory();
         try
         {
-            var names = Enumerable.Range(0, paths).Select(i => $"/avatar/parameters/Bench{i:D4}").ToArray();
             byte[] arguments = [.. StringBytes(",i"), .. Number(0)];
             foreach (bool gpu in new[] { true, false })
             {
+                var names = Enumerable.Range(0, paths).Select(i => $"/avatar/parameters/Bench{i:D4}").ToArray();
                 using var sink = Local();
                 using var reservation = Local();
                 int port = Port(reservation);
@@ -202,30 +202,50 @@ static partial class Checks
                         Pump();
                         return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                     }
-                    void CheckVisibleRow(int value)
+                    void CheckVisibleRow(int index, string name, int value, int expectedCount)
                     {
-                        object row = window.Paths.Items[0];
-                        Check(row is MainWindow.PathRow path && path.Path == names[0] && path.Count == value + 1 &&
+                        object row = window.Paths.Items[index];
+                        Check(window.Paths.Items.Count == paths && row is MainWindow.PathRow path && path.Path == name && path.Count == expectedCount &&
+                            window.Paths.Columns[0].GetCellContent(row) is TextBlock { IsVisible: true } address && address.Text == name &&
                             window.Paths.Columns[1].GetCellContent(row) is TextBlock { IsVisible: true } preview &&
                             preview.Text == value.ToString() &&
                             window.Paths.Columns[2].GetCellContent(row) is TextBlock { IsVisible: true } count &&
-                            count.Text == (value + 1).ToString(), "UI benchmark did not render the updated value and count");
+                            count.Text == expectedCount.ToString(), "UI benchmark did not render the expected path, value and count");
                     }
                     double initial = MeasureRefresh();
-                    Check(window.Paths.Items.Count == paths, "UI benchmark initial rows missing");
-                    CheckVisibleRow(0);
-                    double sum = 0, max = 0;
-                    for (int round = 1; round <= rounds; round++)
+                    CheckVisibleRow(0, names[0], 0, 1);
+                    Console.WriteLine($"WPF ({(gpu ? "GPU enabled" : "software")}): {paths} initial={initial:F2} ms (refresh, binding and layout/render dispatch)");
+                    void MeasureBatch(int size, bool evict, int previousUpdates)
                     {
-                        BinaryPrimitives.WriteInt32BigEndian(arguments.AsSpan(4), round);
-                        for (int i = 0; i < updates; i++) router.Traffic.Record(port, 1, names[i], arguments);
-                        double elapsed = MeasureRefresh();
-                        CheckVisibleRow(round);
-                        sum += elapsed;
-                        max = Math.Max(max, elapsed);
+                        double sum = 0, max = 0;
+                        for (int round = 1; round <= rounds; round++)
+                        {
+                            // The first 200 paths are hot. Scroll to each untouched LRU batch before timing.
+                            int index = evict ? updates + (round - 1) * size : 0;
+                            if (evict)
+                            {
+                                window.Paths.ScrollIntoView(window.Paths.Items[index + size - 1]);
+                                Pump();
+                                window.Paths.ScrollIntoView(window.Paths.Items[index]);
+                                Pump();
+                            }
+                            int value = previousUpdates + round;
+                            BinaryPrimitives.WriteInt32BigEndian(arguments.AsSpan(4), value);
+                            for (int i = index; i < index + size; i++)
+                            {
+                                if (evict) names[i] = $"/avatar/parameters/New{i:D4}";
+                                router.Traffic.Record(port, 1, names[i], arguments);
+                            }
+                            double elapsed = MeasureRefresh();
+                            CheckVisibleRow(index, names[index], value, evict ? 1 : value + 1);
+                            sum += elapsed;
+                            max = Math.Max(max, elapsed);
+                        }
+                        Console.WriteLine($"  {size} {(evict ? "evictions" : "updates")} x {rounds}: mean={sum / rounds:F2} ms max={max:F2} ms");
                     }
-                    Console.WriteLine($"WPF ({(gpu ? "GPU enabled" : "software")}): {paths} initial={initial:F2} ms, " +
-                        $"{updates} updates x {rounds}: mean={sum / rounds:F2} ms max={max:F2} ms (refresh, binding and layout/render dispatch)");
+                    MeasureBatch(updates, false, 0);
+                    MeasureBatch(50, false, rounds);
+                    MeasureBatch(50, true, 0);
                 }
                 finally { window.Close(); }
             }

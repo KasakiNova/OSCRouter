@@ -10,6 +10,7 @@ namespace OscRouter;
 public partial class App : Application
 {
     readonly string programDirectory, localDirectory;
+    readonly Lock logLock = new();
     Router? router;
     Mutex? instance;
     EventWaitHandle? wake;
@@ -52,7 +53,17 @@ public partial class App : Application
         {
             var location = ConfigLocation.Resolve(programDirectory, localDirectory);
             file = location.FileName;
-            if (!Acquire(file)) { Shutdown(); return; }
+            try
+            {
+                if (!Acquire(file)) { Shutdown(); return; }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                MessageBox.Show("无法访问单实例通知。请检查是否已在其他账户或不同权限下启动，关闭已有实例后重试。",
+                    "OSC 路由器", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Shutdown(1);
+                return;
+            }
             location.Migrate();
             router = location.OpenRouter(message => MessageBox.Show(
                 $"配置无法读取：{message}\n{file}\n\n备份损坏的配置并恢复默认设置？选择“否”将保留原文件并退出。",
@@ -72,17 +83,22 @@ public partial class App : Application
         }
     }
 
-    void Log(Exception exception)
+    internal void Log(Exception exception)
     {
         if (file == null) return;
         try
         {
             string log = Path.Combine(Path.GetDirectoryName(file)!, "OscRouter.crash.log");
             var error = exception.GetBaseException();
-            string trace = error.StackTrace ?? "";
+            // Keep method names without exception messages or source file paths.
+            string trace = new System.Diagnostics.StackTrace(error, false).ToString();
             string entry = $"{DateTimeOffset.Now:O} {error.GetType().FullName} 0x{error.HResult:X8}\n{trace[..Math.Min(trace.Length, 2048)]}\n";
-            if (File.Exists(log) && new FileInfo(log).Length >= 64 * 1024) File.WriteAllText(log, entry);
-            else File.AppendAllText(log, entry);
+            lock (logLock)
+            {
+                if (File.Exists(log) && new FileInfo(log).Length + Encoding.UTF8.GetByteCount(entry) > 64 * 1024)
+                    File.WriteAllText(log, entry);
+                else File.AppendAllText(log, entry);
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Trace.WriteLine(e.GetType().Name); }
     }
@@ -93,22 +109,22 @@ public partial class App : Application
         e.SetObserved();
     }
 
-    void Fatal(object sender, UnhandledExceptionEventArgs e)
+    internal void Fatal(object sender, UnhandledExceptionEventArgs e)
     {
-        if (e.ExceptionObject is Exception error) Log(error);
-        if (Dispatcher.HasShutdownStarted) return;
         try
         {
+            if (e.ExceptionObject is Exception error) Log(error);
+            if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.Invoke(() =>
             {
-                try { if (MainWindow is MainWindow window) window.Tray.Dispose(); }
-                finally { StopRouter(); }
+                if (MainWindow is MainWindow window) window.Tray.Dispose();
             }, System.Windows.Threading.DispatcherPriority.Send, CancellationToken.None, TimeSpan.FromSeconds(1));
         }
         catch (Exception cleanup) when (cleanup is TimeoutException or OperationCanceledException or InvalidOperationException)
         {
             Log(cleanup);
         }
+        finally { StopRouter(); }
     }
 
     void StopRouter() => Interlocked.Exchange(ref router, null)?.Dispose();

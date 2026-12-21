@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -8,21 +9,23 @@ namespace OscRouter;
 sealed class Router : IDisposable
 {
     readonly Dictionary<int, Listener> listeners = [];
-    readonly Dictionary<int, string> portErrors = [];
+    readonly List<Listener> staged = [];
+    readonly Dictionary<int, string> portErrors = [], portWarnings = [];
     volatile Routes routes;
     // Keep a single source port: alternating UDP flows into the same sink can queue on Windows.
     readonly Socket output;
     readonly int outputPort;
     int outputOwners = 1;
-    bool disposed;
+    bool editing, disposed;
     LocalNetwork? network;
     long networkTick;
     public Settings Settings => routes.Settings;
     public IReadOnlyDictionary<int, string> PortErrors => portErrors;
+    public IReadOnlyDictionary<int, string> PortWarnings => portWarnings;
     public readonly Traffic Traffic = new();
     public long Received, Forwarded, Copied, Invalid, Errors, LoopDrops;
     public volatile string? LastError;
-    public int Active => listeners.Count;
+    public int Active { get { lock (listeners) return listeners.Count; } }
     public event Action? Updated;
 
     public Router(Settings settings)
@@ -31,6 +34,7 @@ sealed class Router : IDisposable
         try
         {
             routes = new(settings);
+            Traffic.SetRoutes(routes);
             output = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             output.SendBufferSize = 1024 * 1024;
             output.ExclusiveAddressUse = true;
@@ -90,21 +94,65 @@ sealed class Router : IDisposable
         (ushort)(source >> 32) == outputPort &&
         (Volatile.Read(ref network) ?? routes.Network).IsLocal((uint)source);
 
-    // Startup/retry isolates failed inputs. A saved edit stages additions before touching live ports.
-    public void Apply(Settings settings, string? saveTo = null)
+    // Serialize edits, but never make fatal cleanup wait for network queries or disk I/O.
+    void BeginEdit()
+    {
+        lock (listeners)
+        {
+            CheckOpen();
+            if (editing) throw new InvalidOperationException("配置正在更新。");
+            editing = true;
+        }
+    }
+
+    void CheckOpen()
     {
         if (disposed) throw new ObjectDisposedException(nameof(Router));
+    }
+
+    void EndEdit()
+    {
+        lock (listeners) editing = false;
+    }
+
+    public void UpdatePreferences(bool? darkMode, bool closeToTray, bool useGpuRendering, string file)
+    {
+        BeginEdit();
+        try
+        {
+            var next = routes.WithPreferences(darkMode, closeToTray, useGpuRendering);
+            next.Settings.Save(file);
+            lock (listeners)
+            {
+                CheckOpen();
+                routes = next;
+            }
+        }
+        finally { EndEdit(); }
+    }
+
+    public void Apply(Settings settings, string? saveTo = null)
+    {
+        BeginEdit();
+        try { ApplyCore(settings, saveTo); }
+        finally { EndEdit(); }
+    }
+
+    // Startup/retry isolates failed inputs. A saved edit stages additions before touching live ports.
+    void ApplyCore(Settings settings, string? saveTo)
+    {
         // Refresh on the next edit after a missed notification or a failed address query.
         var previousNetwork = Volatile.Read(ref network);
         bool expired = Environment.TickCount64 - Volatile.Read(ref networkTick) >= 60_000;
-        var next = new Routes(settings, expired ? null : previousNetwork);
-        var added = new List<Listener>();
+        var next = routes.Update(settings, expired ? null : previousNetwork);
         var replaced = new List<Input>();
         var failures = new Dictionary<int, string>();
         try
         {
             foreach (var input in settings.Inputs)
+            lock (listeners)
             {
+                CheckOpen();
                 if (listeners.TryGetValue(input.Port, out var live))
                 {
                     if (live.Input.Lan != input.Lan) replaced.Add(live.Input);
@@ -116,7 +164,7 @@ sealed class Router : IDisposable
                     failures[input.Port] = error;
                     continue;
                 }
-                try { added.Add(new Listener(this, input)); }
+                try { staged.Add(new Listener(this, input)); }
                 catch (IOException e) when (saveTo == null) { failures[input.Port] = e.Message; }
             }
             // Exclusive same-port binds must wait until the new file is flushed and ready to replace.
@@ -125,7 +173,11 @@ sealed class Router : IDisposable
                 foreach (var old in replaced)
                 {
                     Stop(old.Port);
-                    added.Add(new Listener(this, settings.Inputs.Single(i => i.Port == old.Port)));
+                    lock (listeners)
+                    {
+                        CheckOpen();
+                        staged.Add(new Listener(this, settings.Inputs.Single(i => i.Port == old.Port)));
+                    }
                 }
             }
             if (saveTo == null) Rebind();
@@ -133,12 +185,15 @@ sealed class Router : IDisposable
         }
         catch
         {
-            foreach (var listener in added) listener.Dispose();
-            foreach (var old in replaced)
+            lock (listeners)
             {
-                if (listeners.ContainsKey(old.Port)) continue;
-                try { Start(new Listener(this, old)); }
-                catch (IOException e) { portErrors[old.Port] = e.Message; }
+                CloseStaged();
+                foreach (var old in replaced)
+                {
+                    if (disposed || listeners.ContainsKey(old.Port)) continue;
+                    try { Start(new Listener(this, old)); }
+                    catch (IOException e) { portErrors[old.Port] = e.Message; }
+                }
             }
             throw;
         }
@@ -150,10 +205,24 @@ sealed class Router : IDisposable
         }
         if (next.Network != previousNetwork && Interlocked.CompareExchange(ref network, next.Network, previousNetwork) == previousNetwork)
             Volatile.Write(ref networkTick, Environment.TickCount64);
-        routes = next;
-        portErrors.Clear();
-        foreach (var failure in failures) portErrors.Add(failure.Key, failure.Value);
-        foreach (var listener in added) Start(listener);
+        lock (listeners)
+        {
+            CheckOpen();
+            routes = next;
+        }
+        // Re-evaluating monitor paths may invoke many matchers. Keep shutdown independent.
+        Traffic.SetRoutes(next);
+        lock (listeners)
+        {
+            CheckOpen();
+            portErrors.Clear();
+            foreach (var failure in failures) portErrors.Add(failure.Key, failure.Value);
+            if (saveTo == null)
+                foreach (var live in listeners.Values)
+                    if (portWarnings.ContainsKey(live.Input.Port)) live.RetryIPv6();
+            foreach (var listener in staged) Start(listener);
+            staged.Clear();
+        }
     }
 
     void Start(Listener listener)
@@ -164,17 +233,39 @@ sealed class Router : IDisposable
 
     void Stop(int port)
     {
-        if (listeners.Remove(port, out var listener)) listener.Dispose();
+        Listener? listener;
+        lock (listeners)
+        {
+            CheckOpen();
+            if (!listeners.Remove(port, out listener)) return;
+            listener.Close();
+            portWarnings.Remove(port);
+        }
+        listener.Join(Environment.TickCount64 + 1000);
+    }
+
+    void CloseStaged()
+    {
+        foreach (var listener in staged) listener.Close();
+        staged.Clear();
     }
 
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
+        Listener[] closing;
+        lock (listeners)
+        {
+            if (disposed) return;
+            disposed = true;
+            CloseStaged();
+            closing = [.. listeners.Values];
+            listeners.Clear();
+            foreach (var listener in closing) listener.Close();
+        }
         NetworkChange.NetworkAddressChanged -= AddressesChanged;
-        foreach (var listener in listeners.Values) listener.Dispose();
-        listeners.Clear();
         ReleaseOutput();
+        long deadline = Environment.TickCount64 + 1000;
+        foreach (var listener in closing) listener.Join(deadline);
     }
 
     // A timed-out listener must finish its last send before the shared socket is closed.
@@ -198,16 +289,23 @@ sealed class Router : IDisposable
         }
     }
 
-    sealed class Listener : IDisposable
+    internal struct ReceiveBackoff
+    {
+        int delay;
+        public int Next() => delay = delay == 0 ? 10 : Math.Min(250, delay * 2);
+        public void Reset() => delay = 0;
+    }
+
+    sealed class Listener
     {
         readonly Socket socket;
-        readonly Listener? ipv6;
+        Listener? ipv6;
         Task? receiver;
         readonly Router router;
         public readonly Input Input;
         readonly Osc osc = new();
         readonly List<Message> messages = [];
-        readonly (int Hash, long Start, int Count)[] recent = new (int, long, int)[128];
+        readonly Feedback feedback = new();
         bool[] allowed = [], selected = [];
         byte[] filtered = [];
         volatile bool stopped;
@@ -223,12 +321,6 @@ sealed class Router : IDisposable
                 socket.ExclusiveAddressUse = true;
                 socket.ReceiveBufferSize = 1024 * 1024;
                 socket.Bind(new IPEndPoint(ip, input.Port));
-                if (!v6 && Socket.OSSupportsIPv6)
-                {
-                    try { ipv6 = new Listener(router, input, true); }
-                    catch (SocketException e) when (e.SocketErrorCode is SocketError.AddressFamilyNotSupported
-                        or SocketError.AddressNotAvailable or SocketError.ProtocolNotSupported) { }
-                }
             }
             catch (SocketException e)
             {
@@ -236,6 +328,20 @@ sealed class Router : IDisposable
                 if (v6) throw;
                 throw new IOException($"无法监听 {input.Port}：{e.Message}", e);
             }
+        }
+
+        public void RetryIPv6()
+        {
+            router.portWarnings.Remove(Input.Port);
+            try { ipv6 = new Listener(router, Input, true); }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.AddressFamilyNotSupported
+                or SocketError.AddressNotAvailable or SocketError.ProtocolNotSupported) { return; }
+            catch (SocketException e)
+            {
+                router.portWarnings[Input.Port] = $"无法监听 [::1]:{Input.Port}：{e.Message}";
+                return;
+            }
+            ipv6.Start();
         }
 
         public void Start()
@@ -246,30 +352,39 @@ sealed class Router : IDisposable
                 try { await Run().ConfigureAwait(false); }
                 finally { router.ReleaseOutput(); }
             });
-            ipv6?.Start();
+            if (socket.AddressFamily == AddressFamily.InterNetwork && Socket.OSSupportsIPv6) RetryIPv6();
         }
 
-        public void Dispose()
+        public void Close()
         {
             stopped = true;
             socket.Dispose();
+            ipv6?.Close();
+        }
+
+        public void Join(long deadline)
+        {
             try
             {
-                if (receiver != null && !receiver.Wait(1000)) router.Error(new TimeoutException());
+                if (receiver != null && !receiver.Wait((int)Math.Max(0, deadline - Environment.TickCount64)))
+                    router.Error(new TimeoutException());
             }
             catch (AggregateException e) { router.Error(e.GetBaseException()); }
-            finally { ipv6?.Dispose(); }
+            ipv6?.Join(deadline);
         }
 
         async Task Run()
         {
             var buffer = new byte[65536];
             var sender = new SocketAddress(socket.AddressFamily);
+            var backoff = new ReceiveBackoff();
             while (!stopped)
             {
                 try
                 {
                     int size = await socket.ReceiveFromAsync(buffer, SocketFlags.None, sender).ConfigureAwait(false);
+                    if (stopped) return;
+                    backoff.Reset();
                     Interlocked.Increment(ref router.Received);
                     // IPv6 accepts only ::1, so a zero IP distinguishes it from every IPv4 sender.
                     ulong source = BinaryPrimitives.ReadUInt64BigEndian(sender.Buffer.Span);
@@ -280,32 +395,10 @@ sealed class Router : IDisposable
                 {
                     if (stopped) return;
                     router.Error(e);
-                    await Task.Delay(10).ConfigureAwait(false);
+                    await Task.Delay(backoff.Next()).ConfigureAwait(false);
                 }
                 router.Notify();
             }
-        }
-
-        // Bound rapid identical echoes without throttling distinct high-rate tracking samples.
-        bool Echo(ReadOnlySpan<byte> packet, ulong sender)
-        {
-            var hash = new HashCode();
-            hash.Add(sender);
-            if (packet[0] == '/') hash.AddBytes(packet);
-            else
-            {
-                // Bridges can restamp or repackage a bundle without changing its messages.
-                foreach (var message in messages)
-                {
-                    hash.Add(message.Path);
-                    hash.AddBytes(packet[message.Arguments..message.End]);
-                }
-            }
-            int key = hash.ToHashCode();
-            ref var slot = ref recent[key & (recent.Length - 1)];
-            long now = Environment.TickCount64;
-            if (key != slot.Hash || now - slot.Start >= 64) slot = (key, now, 0);
-            return ++slot.Count > 16;
         }
 
         void Route(ReadOnlySpan<byte> packet, ulong sender)
@@ -313,7 +406,7 @@ sealed class Router : IDisposable
             messages.Clear();
             if (!osc.Parse(packet, messages)) { Interlocked.Increment(ref router.Invalid); return; }
             if (messages.Count == 0) return;
-            if (Echo(packet, sender)) { Interlocked.Increment(ref router.LoopDrops); return; }
+            var delivery = new Delivery(sender, Stopwatch.GetTimestamp());
             var routes = router.routes;
             if (allowed.Length < messages.Count)
             {
@@ -332,7 +425,7 @@ sealed class Router : IDisposable
                 foreach (var input in routes.Settings.Inputs)
                     if (input.Port == Input.Port && input.ForwardToMain)
                     {
-                        Send(packet, routes.Main, allowed, count, routes, ref router.Forwarded);
+                        Send(packet, routes.Main, allowed, count, routes, ref router.Forwarded, ref delivery);
                         break;
                     }
             }
@@ -353,16 +446,39 @@ sealed class Router : IDisposable
                         }
                     }
                 }
-                if (hits > 0) Send(packet, copy.Address, selected, hits, routes, ref router.Copied);
+                if (hits > 0) Send(packet, copy.Address, selected, hits, routes, ref router.Copied, ref delivery);
             }
-            router.Traffic.RecordBatch(Input.Port, sender, messages, packet);
+            if (delivery.Dropped) Interlocked.Increment(ref router.LoopDrops);
+            if (!stopped) router.Traffic.RecordBatch(Input.Port, sender, messages, packet);
         }
 
-        void Send(ReadOnlySpan<byte> packet, SocketAddress address, bool[] keep, int count, Routes routes, ref long sent)
+        struct Delivery(ulong sender, long now)
         {
+            public readonly ulong Sender = sender;
+            public readonly long Now = now;
+            public Feedback.Content? Full;
+            public bool Identified, Dropped;
+        }
+
+        void Send(ReadOnlySpan<byte> packet, SocketAddress address, bool[] keep, int count, Routes routes,
+            ref long sent, ref Delivery delivery)
+        {
+            if (stopped) return;
             if (router.UnsafeAfterNetworkChange(address, routes))
             {
-                Interlocked.Increment(ref router.LoopDrops);
+                delivery.Dropped = true;
+                return;
+            }
+            ulong target = BinaryPrimitives.ReadUInt64BigEndian(address.Buffer.Span);
+            if (delivery.Full is not Feedback.Content content || count != messages.Count)
+            {
+                content = feedback.Identify(packet, messages, keep, !delivery.Identified);
+                delivery.Identified = true;
+                if (count == messages.Count) delivery.Full = content;
+            }
+            if (feedback.Block(delivery.Sender, target, content, delivery.Now))
+            {
+                delivery.Dropped = true;
                 return;
             }
             if (count != messages.Count)
@@ -375,6 +491,7 @@ sealed class Router : IDisposable
             try
             {
                 router.output.SendTo(packet, SocketFlags.None, address);
+                feedback.Sent(delivery.Sender, target, content, delivery.Now);
                 Interlocked.Increment(ref sent);
             }
             catch (SocketException e) { router.Error(e); }

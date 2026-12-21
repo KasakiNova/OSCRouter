@@ -14,6 +14,7 @@ sealed class Osc
 
     // Keep repeated names per input without interning unbounded LAN data.
     readonly HashSet<string> paths = new(StringComparer.Ordinal);
+    string[]? slots;
 
     public static bool ValidPath(string path, bool wildcard = false)
     {
@@ -52,7 +53,15 @@ sealed class Osc
         {
             var path = messages[i].Path;
             if (path.Length > MaxCachedLength) continue;
-            if (paths.Count == CachedPaths && !paths.Contains(path)) paths.Clear();
+            if (paths.Count == CachedPaths)
+            {
+                if (paths.Contains(path)) continue;
+                // FIFO misses on every packet in a repeating cycle just over capacity.
+                slots ??= paths.ToArray();
+                ref var slot = ref slots[(uint)path.GetHashCode() % CachedPaths];
+                paths.Remove(slot);
+                slot = path;
+            }
             paths.Add(path);
         }
         return true;

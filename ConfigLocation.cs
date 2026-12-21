@@ -4,25 +4,29 @@ namespace OscRouter;
 
 internal readonly record struct ConfigLocation(string FileName, string? Import = null)
 {
+    internal static bool IsWriteProtected(IOException error) =>
+        error.HResult == unchecked((int)0x80070013); // HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT)
+
     public static ConfigLocation Resolve(string programDirectory, string localDirectory)
     {
         string portable = Path.GetFullPath(Path.Combine(programDirectory, "router.json"));
-        string? import = null;
-        try
+        FileAttributes? attributes;
+        try { attributes = File.GetAttributes(portable); }
+        catch (FileNotFoundException) { attributes = null; }
+        if (attributes.HasValue && (attributes.Value & FileAttributes.ReadOnly) == 0)
         {
             // Saving replaces the file by rename. A write handle here would race another launch reading it.
-            if ((File.GetAttributes(portable) & FileAttributes.ReadOnly) == 0)
+            try
             {
                 using var probe = new FileStream(portable + $".{Guid.NewGuid():N}.tmp", FileMode.CreateNew,
                     FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
                 return new(portable);
             }
-            import = portable;
+            catch (UnauthorizedAccessException) { }
+            catch (IOException error) when (IsWriteProtected(error)) { }
         }
-        catch (FileNotFoundException) { }
-        catch (UnauthorizedAccessException) { import = portable; }
         if (string.IsNullOrWhiteSpace(localDirectory)) throw new IOException("找不到本地应用数据目录。");
-        return new(Path.GetFullPath(Path.Combine(localDirectory, "OscRouter", "router.json")), import);
+        return new(Path.GetFullPath(Path.Combine(localDirectory, "OscRouter", "router.json")), attributes.HasValue ? portable : null);
     }
 
     // Called only by the owner of the destination configuration.

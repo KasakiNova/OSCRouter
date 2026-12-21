@@ -71,10 +71,25 @@ internal partial class MainWindow
             port => Apply(Config with { Main = Config.Main with { Host = host.Text.Trim(), Port = port } }), ("IPv4 地址或 localhost", host));
     }
 
+    internal static int? SuggestInputPort(Input[] inputs)
+    {
+        int next = inputs.Select(i => i.Port).DefaultIfEmpty(9099).Max() + 1;
+        if (next <= 65535) return next;
+        var used = inputs.Select(i => i.Port).ToHashSet();
+        if (used.Count == 65535) return null;
+        next = 9100;
+        while (used.Contains(next)) next = next == 65535 ? 1 : next + 1;
+        return next;
+    }
+
     void AddInput(object sender, RoutedEventArgs e)
     {
+        if (SuggestInputPort(Config.Inputs) is not int next)
+        {
+            MessageBox.Show(this, "所有端口均已配置。", "添加监听端口");
+            return;
+        }
         var lan = new CheckBox { Content = "允许局域网输入（0.0.0.0）" };
-        int next = Math.Min(65535, Config.Inputs.Select(i => i.Port).DefaultIfEmpty(9099).Max() + 1);
         Edit("添加监听端口", "开放局域网后所有可达设备均可发送控制消息。来源软件请关闭 OSCQuery 自动发现并手动设置端口。9001 默认仅复制，防止回传 VRChat。", next, port =>
         {
             var input = new Input(port, lan.IsChecked == true, ForwardToMain: port != 9001);
@@ -106,9 +121,9 @@ internal partial class MainWindow
                 };
                 Rule[] copies = rule == null ? [.. Config.Copies, copy] : [.. Config.Copies];
                 if (rule != null) copies[Rules.SelectedIndex] = copy;
-                if (!Apply(Config with { Copies = copies.Distinct().ToArray() })) return false;
+                if (!Apply(Config with { Copies = Settings.DeduplicateRules(copies) })) return false;
                 Navigation.SelectedIndex = 1;
-                Rules.SelectedIndex = Array.IndexOf(Config.Copies, copy);
+                Rules.SelectedIndex = Array.FindIndex(Config.Copies, r => Settings.SameRule(r, copy));
                 Rules.ScrollIntoView(Rules.SelectedItem);
                 return true;
             }, ("来源入口", scope), ("匹配方式", mode), ("OSC 路径", pattern), ("目标 IPv4 或 localhost", host));

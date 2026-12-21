@@ -4,7 +4,7 @@ using System.Text;
 namespace OscRouter;
 
 readonly record struct Reading(string Path, Preview Preview, long Count, DateTime LastUtc, long LastTick,
-    bool Shared, bool MultipleSenders, bool HadConflict)
+    bool Shared, bool MultipleSenders, bool HadConflict, bool MultipleInputs)
 {
     public DateTime Last => LastUtc.ToLocalTime();
     public string Value => Preview.Value;
@@ -43,43 +43,86 @@ sealed class Traffic
 {
     const int Window = 10000;
 
-    sealed class Entry(string path, List<Entry> peers)
+    sealed class Entry(int port, string path, List<Entry> peers, long tick)
     {
         public readonly string Path = path;
         public readonly List<Entry> Peers = peers;
-        public long Count, Tick, MultipleUntil;
-        public ulong Sender, Previous;
-        public long PreviousTick;
+        public long Count, MultipleUntil;
+        public long Tick = tick;
+        ulong sender;
+        (ulong Sender, long Tick)[]? previous;
+        int next;
+        bool main;
+        HashSet<int>? copies;
         public DateTime LastUtc;
         public volatile bool HadConflict;
         public Preview Preview = new();
 
-        public bool Shared(long now)
+        // Only paths with peers need destination matching. Group indices belong to one route snapshot.
+        public void SetOutputs(Routes? routes)
         {
-            if (!HadConflict || now - Tick > Window) return false;
-            lock (Peers)
-                foreach (var peer in Peers)
-                    if (peer != this && now - Volatile.Read(ref peer.Tick) <= Window) return true;
+            copies?.Clear();
+            main = routes == null;
+            if (routes == null) return;
+            foreach (var input in routes.Settings.Inputs)
+                if (input.Port == port) { main = input.ForwardToMain; break; }
+            for (int i = 0; i < routes.Copies.Length; i++)
+                foreach (var rule in routes.Copies[i].Rules)
+                    if ((rule.Port == 0 || rule.Port == port) && rule.Matches(Path))
+                    {
+                        (copies ??= []).Add(i);
+                        break;
+                    }
+        }
+
+        bool CompetesWith(Entry peer)
+        {
+            if (main && peer.main) return true;
+            if (copies != null && peer.copies != null)
+                foreach (int copy in copies)
+                    if (peer.copies.Contains(copy)) return true;
             return false;
         }
 
-        public void Record(ulong sender, ReadOnlySpan<byte> arguments, long now, DateTime utc)
+        public (bool Multiple, bool Shared) Activity(long now, bool remember = false)
         {
-            // The low 32 bits identify the IP. A single same-IP port change may just be a restart.
-            if (Count != 0 && Sender != sender)
+            if (now - Volatile.Read(ref Tick) > Window) return default;
+            bool multiple = false, shared = false;
+            lock (Peers)
+                foreach (var peer in Peers)
+                {
+                    if (peer == this || now - Volatile.Read(ref peer.Tick) > Window) continue;
+                    multiple = true;
+                    if (!CompetesWith(peer)) continue;
+                    shared = true;
+                    if (!remember) break;
+                    HadConflict = peer.HadConflict = true;
+                }
+            return (multiple, shared);
+        }
+
+        public void Record(ulong source, ReadOnlySpan<byte> arguments, long now, DateTime utc)
+        {
+            bool resumed = now - Tick > Window;
+            // The low 32 bits identify the IP. Only returning same-IP endpoints imply alternation.
+            if (Count != 0 && sender != source && !resumed)
             {
-                if (now - Tick <= Window && ((uint)Sender != (uint)sender ||
-                    (Previous == sender && now - PreviousTick <= Window)))
+                previous ??= new (ulong, long)[4];
+                bool repeated = false;
+                foreach (var item in previous)
+                    if (item.Sender == source && now - item.Tick <= Window) { repeated = true; break; }
+                if ((uint)sender != (uint)source || repeated)
                 {
                     MultipleUntil = now + Window;
                     HadConflict = true;
                 }
-                Previous = Sender;
-                PreviousTick = Tick;
+                previous[next] = (sender, Tick);
+                next = (next + 1) % previous.Length;
             }
-            Sender = sender;
+            sender = source;
             Count++;
             Volatile.Write(ref Tick, now);
+            if (resumed) Activity(now, remember: true);
             LastUtc = utc;
             if (Preview.Published) Preview = new();
             Preview.Set(arguments);
@@ -94,75 +137,109 @@ sealed class Traffic
         public bool Removed;
     }
 
-    readonly ConcurrentDictionary<int, Port> ports = new();
-    readonly Dictionary<string, List<Entry>> paths = new(StringComparer.Ordinal);
-    public long NotDisplayed;
-
-    // Only membership changes need the cross-port index, not repeated packets.
-    Entry Add(string path)
+    // A batch captures one generation, including its cross-port index and omission counter.
+    sealed class Generation(Routes? routes)
     {
-        lock (paths)
+        public readonly ConcurrentDictionary<int, Port> Ports = new();
+        public readonly Dictionary<string, List<Entry>> Paths = new(StringComparer.Ordinal);
+        public Routes? Routes = routes;
+        public long NotDisplayed;
+
+        public Entry Add(int port, string path, long now)
         {
-            if (!paths.TryGetValue(path, out var peers)) paths[path] = peers = [];
-            var row = new Entry(path, peers);
-            lock (peers)
+            lock (Paths)
             {
-                if (peers.Count != 0)
+                if (!Paths.TryGetValue(path, out var peers)) Paths[path] = peers = [];
+                var row = new Entry(port, path, peers, now);
+                lock (peers)
                 {
-                    row.HadConflict = true;
-                    foreach (var peer in peers) peer.HadConflict = true;
+                    if (peers.Count == 1) peers[0].SetOutputs(Routes);
+                    if (peers.Count != 0)
+                    {
+                        row.SetOutputs(Routes);
+                        row.Activity(now, remember: true);
+                    }
+                    peers.Add(row);
                 }
-                peers.Add(row);
+                return row;
             }
-            return row;
+        }
+
+        public void Unlink(Entry row)
+        {
+            lock (Paths)
+            lock (row.Peers)
+            {
+                row.Peers.Remove(row);
+                if (row.Peers.Count == 0) Paths.Remove(row.Path);
+            }
         }
     }
 
-    void Unlink(Entry row)
+    readonly object configuration = new();
+    volatile Generation current = new(null);
+    public ref long NotDisplayed => ref current.NotDisplayed;
+
+    public void SetRoutes(Routes routes)
     {
-        lock (paths)
-        lock (row.Peers)
+        lock (configuration)
+        lock (current.Paths)
         {
-            row.Peers.Remove(row);
-            if (row.Peers.Count == 0) paths.Remove(row.Path);
+            var previous = current.Routes;
+            current.Routes = routes;
+            if (previous != null && previous.Copies == routes.Copies && previous.Settings.Inputs == routes.Settings.Inputs)
+                return;
+            long now = Environment.TickCount64;
+            foreach (var peers in current.Paths.Values)
+            {
+                if (peers.Count < 2) continue;
+                lock (peers)
+                {
+                    foreach (var row in peers) row.SetOutputs(routes);
+                    foreach (var row in peers) row.Activity(now, remember: true);
+                }
+            }
         }
     }
 
     public void Record(int port, ulong sender, string path, ReadOnlySpan<byte> arguments)
     {
-        var state = ports.GetOrAdd(port, static _ => new());
+        var generation = current;
+        var state = generation.Ports.GetOrAdd(port, static _ => new());
         lock (state)
-            if (!state.Removed) Record(state, sender, path, arguments, Environment.TickCount64, DateTime.UtcNow);
+            if (!state.Removed) Record(generation, port, state, sender, path, arguments, Environment.TickCount64, DateTime.UtcNow);
     }
 
     public void RecordBatch(int port, ulong sender, List<Message> messages, ReadOnlySpan<byte> packet)
     {
-        var state = ports.GetOrAdd(port, static _ => new());
+        var generation = current;
+        var state = generation.Ports.GetOrAdd(port, static _ => new());
         lock (state)
         {
             if (state.Removed) return;
             long now = Environment.TickCount64;
             var utc = DateTime.UtcNow;
             foreach (var m in messages)
-                Record(state, sender, m.Path, packet[m.Arguments..m.End], now, utc);
+                Record(generation, port, state, sender, m.Path, packet[m.Arguments..m.End], now, utc);
         }
     }
 
-    void Record(Port state, ulong sender, string path, ReadOnlySpan<byte> arguments, long now, DateTime utc)
+    static void Record(Generation generation, int port, Port state, ulong sender, string path,
+        ReadOnlySpan<byte> arguments, long now, DateTime utc)
     {
         if (!state.Rows.TryGetValue(path, out var node))
         {
             if (path.Length > 2048 || state.Rows.Count >= 4096)
             {
                 state.Omitted++;
-                Interlocked.Increment(ref NotDisplayed);
+                Interlocked.Increment(ref generation.NotDisplayed);
                 if (path.Length > 2048) return;
                 var oldest = state.Recent.First!.Value;
                 state.Recent.RemoveFirst();
                 state.Rows.Remove(oldest.Path);
-                Unlink(oldest);
+                generation.Unlink(oldest);
             }
-            state.Rows[path] = node = state.Recent.AddLast(Add(path));
+            state.Rows[path] = node = state.Recent.AddLast(generation.Add(port, path, now));
         }
         else if (node != state.Recent.Last)
         {
@@ -174,7 +251,7 @@ sealed class Traffic
 
     public Reading[] Read(int port)
     {
-        if (!ports.TryGetValue(port, out var state)) return [];
+        if (!current.Ports.TryGetValue(port, out var state)) return [];
         lock (state)
         {
             long now = Environment.TickCount64;
@@ -184,8 +261,9 @@ sealed class Traffic
             {
                 var row = node.Value;
                 row.Preview.Published = true;
+                var activity = row.Activity(now);
                 result[i++] = new(row.Path, row.Preview, row.Count, row.LastUtc, row.Tick,
-                    row.Shared(now), row.MultipleUntil > now, row.HadConflict);
+                    activity.Shared, row.MultipleUntil > now, row.HadConflict, activity.Multiple);
             }
             return result;
         }
@@ -193,7 +271,7 @@ sealed class Traffic
 
     public bool HasConflict(int port, IReadOnlyDictionary<string, int> trusted)
     {
-        if (!ports.TryGetValue(port, out var state)) return false;
+        if (!current.Ports.TryGetValue(port, out var state)) return false;
         lock (state)
         {
             long now = Environment.TickCount64;
@@ -203,7 +281,7 @@ sealed class Traffic
                 if (!row.HadConflict) continue;
                 int owner = trusted.GetValueOrDefault(row.Path);
                 if (owner != 0 && owner != port) continue;
-                if (row.MultipleUntil > now || (owner == 0 && row.Shared(now))) return true;
+                if (row.MultipleUntil > now || (owner == 0 && row.Activity(now).Shared)) return true;
             }
             return false;
         }
@@ -211,17 +289,20 @@ sealed class Traffic
 
     public void Remove(int port)
     {
-        if (!ports.TryRemove(port, out var state)) return;
+        var generation = current;
+        if (!generation.Ports.TryGetValue(port, out var state)) return;
         lock (state)
         {
+            if (state.Removed) return;
             state.Removed = true;
-            foreach (var row in state.Recent) Unlink(row);
-            Interlocked.Add(ref NotDisplayed, -state.Omitted);
+            foreach (var row in state.Recent) generation.Unlink(row);
+            Interlocked.Add(ref generation.NotDisplayed, -state.Omitted);
+            generation.Ports.TryRemove(port, out _);
         }
     }
 
     public void Clear()
     {
-        foreach (var port in ports.Keys) Remove(port);
+        lock (configuration) current = new(current.Routes);
     }
 }
