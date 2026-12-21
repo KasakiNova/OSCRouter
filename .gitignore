@@ -1,0 +1,18 @@
+# .NET and WPF build output
+[Bb]in/
+[Oo]bj/
+TestResults/
+*_wpftmp.csproj
+/dist/
+
+# Local settings and atomic save files
+router.json
+router.json.*.tmp
+
+# Developer workspace
+/agent_tmp/
+.vs/
+.idea/
+*.suo
+*.user
+*.rsuser
