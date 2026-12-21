@@ -8,6 +8,8 @@ TestResults/
 # Local settings and atomic save files
 router.json
 router.json.*.tmp
+router.json.corrupt.*
+OscRouter.crash.log
 
 # Developer workspace
 /agent_tmp/

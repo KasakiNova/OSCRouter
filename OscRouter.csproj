@@ -6,13 +6,20 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Router.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Checks/**;agent_tmp/**;dist/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(OscRouterTestBuild)' == 'true'">
+    <OutputPath>bin/Checks/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/Checks/$(Configuration)/</IntermediateOutputPath>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <PackageReference Include="WPF-UI.Tray" Version="4.3.0" />
     <Using Include="System.IO" />
     <Resource Include="Router.ico" />
-    <Compile Remove="Checks/**/*.cs" />
-    <InternalsVisibleTo Include="Checks" />
+    <InternalsVisibleTo Include="Checks" Condition="'$(OscRouterTestBuild)' == 'true' And '$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
 </Project>

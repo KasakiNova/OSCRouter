@@ -7,12 +7,20 @@ namespace OscRouter;
 internal partial class MainWindow
 {
     static Ui.TextBox Field(string text) => new() { Text = text };
+    TextBlock? editorMessage;
+
+    static void ShowValidation(TextBlock info, string message)
+    {
+        info.Text = message;
+        info.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCautionBrush");
+    }
 
     void Edit(string title, string hint, int initialPort, Func<int, bool> apply, params (string label, Control field)[] fields)
     {
         var dialog = new Ui.FluentWindow
         {
             Owner = this, Title = title, FontFamily = FontFamily, FontSize = 14,
+            WindowBackdropType = Ui.WindowBackdropType.None,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
             ExtendsContentIntoTitleBar = true, Width = 470, SizeToContent = SizeToContent.Height
         };
@@ -42,8 +50,7 @@ internal partial class MainWindow
         {
             if (!int.TryParse(port.Text, out int number) || number is < 1 or > 65535)
             {
-                info.Text = "请输入 1 到 65535 之间的 UDP 端口。";
-                info.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCautionBrush");
+                ShowValidation(info, "请输入 1 到 65535 之间的 UDP 端口。");
                 port.Focus();
                 return;
             }
@@ -52,23 +59,26 @@ internal partial class MainWindow
         buttons.Children.Add(cancel);
         buttons.Children.Add(ok);
         form.Children.Add(buttons);
-        dialog.ShowDialog();
+        editorMessage = info;
+        try { dialog.ShowDialog(); }
+        finally { editorMessage = null; }
     }
 
     void ChangeTarget(object sender, RoutedEventArgs e)
     {
         var host = Field(Config.Main.Host);
-        Edit("VRChat 目标", "默认 127.0.0.1:9000。所有允许的消息都会发往此目标。", Config.Main.Port,
-            port => Apply(Config with { Main = new(host.Text.Trim(), port) }), ("IPv4 地址", host));
+        Edit("VRChat 目标", "默认 127.0.0.1:9000。仅开启主路转发的入口会发往此目标。", Config.Main.Port,
+            port => Apply(Config with { Main = Config.Main with { Host = host.Text.Trim(), Port = port } }), ("IPv4 地址或 localhost", host));
     }
 
     void AddInput(object sender, RoutedEventArgs e)
     {
         var lan = new CheckBox { Content = "允许局域网输入（0.0.0.0）" };
         int next = Math.Min(65535, Config.Inputs.Select(i => i.Port).DefaultIfEmpty(9099).Max() + 1);
-        Edit("添加监听端口", "默认只接收本机消息。开放后所有可达此端口的设备均可发送控制消息。", next, port =>
+        Edit("添加监听端口", "开放局域网后所有可达设备均可发送控制消息。来源软件请关闭 OSCQuery 自动发现并手动设置端口。9001 默认仅复制，防止回传 VRChat。", next, port =>
         {
-            if (!Apply(Config with { Inputs = [.. Config.Inputs, new(port, lan.IsChecked == true)] }, port)) return false;
+            var input = new Input(port, lan.IsChecked == true, ForwardToMain: port != 9001);
+            if (!Apply(Config with { Inputs = [.. Config.Inputs, input] }, port)) return false;
             Navigation.SelectedIndex = 0;
             return true;
         }, ("监听范围", lan));
@@ -86,12 +96,21 @@ internal partial class MainWindow
         Edit(rule == null ? "新增复制规则" : "编辑复制规则", "区分大小写。通配模式下 * 不跨 /，** 可跨层，例如 /avatar/*/Eye*。",
             rule?.Output.Port ?? 9200, port =>
             {
-                var copy = new Rule((scope.SelectedItem as Input)?.Port ?? 0, (Match)mode.SelectedItem, pattern.Text.Trim(), new(host.Text.Trim(), port));
-                if (!Apply(Config with { Copies = Config.Copies.Where(r => r != rule).Append(copy).Distinct().ToArray() })) return false;
+                int source = (scope.SelectedItem as Input)?.Port ?? 0;
+                var match = (Match)mode.SelectedItem;
+                string address = pattern.Text.Trim(), hostname = host.Text.Trim();
+                Rule copy = rule == null ? new(source, match, address, new(hostname, port)) : rule with
+                {
+                    InputPort = source, Mode = match, Path = address,
+                    Output = rule.Output with { Host = hostname, Port = port }
+                };
+                Rule[] copies = rule == null ? [.. Config.Copies, copy] : [.. Config.Copies];
+                if (rule != null) copies[Rules.SelectedIndex] = copy;
+                if (!Apply(Config with { Copies = copies.Distinct().ToArray() })) return false;
                 Navigation.SelectedIndex = 1;
                 Rules.SelectedIndex = Array.IndexOf(Config.Copies, copy);
                 Rules.ScrollIntoView(Rules.SelectedItem);
                 return true;
-            }, ("来源入口", scope), ("匹配方式", mode), ("OSC 路径", pattern), ("目标 IPv4", host));
+            }, ("来源入口", scope), ("匹配方式", mode), ("OSC 路径", pattern), ("目标 IPv4 或 localhost", host));
     }
 }

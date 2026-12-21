@@ -3,16 +3,22 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
+using Microsoft.Testing.Platform.Builder;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OscRouter;
 using Wpf.Ui.Appearance;
 
-static class Checks
+[assembly: DoNotParallelize]
+
+static partial class Checks
 {
     const string Eye = "/avatar/parameters/EyeLeft";
     static void Check(bool condition, string reason)
@@ -20,31 +26,31 @@ static class Checks
         if (!condition) throw new InvalidOperationException(reason);
     }
 
-    static Socket Local()
+    internal static Socket Local()
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
             { ReceiveTimeout = 1000, ReceiveBufferSize = 1024 * 1024, ExclusiveAddressUse = true };
         socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         return socket;
     }
-    static int Port(Socket socket) => ((IPEndPoint)socket.LocalEndPoint!).Port;
-    static Target Destination(Socket socket) => new("127.0.0.1", Port(socket));
-    static byte[] Number(int value)
+    internal static int Port(Socket socket) => ((IPEndPoint)socket.LocalEndPoint!).Port;
+    internal static Target Destination(Socket socket) => new("127.0.0.1", Port(socket));
+    internal static byte[] Number(int value)
     {
         byte[] bytes = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(bytes, value);
         return bytes;
     }
-    static byte[] StringBytes(string value)
+    internal static byte[] StringBytes(string value)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(value);
         Array.Resize(ref bytes, (bytes.Length + 4) & ~3);
         return bytes;
     }
-    static byte[] Packet(string path, int value) => [.. StringBytes(path), .. StringBytes(",i"), .. Number(value)];
-    static byte[] Bundle(int stamp, params byte[][] items) => [.. StringBytes("#bundle"), .. Number(0), .. Number(stamp),
+    internal static byte[] Packet(string path, int value) => [.. StringBytes(path), .. StringBytes(",i"), .. Number(value)];
+    internal static byte[] Bundle(int stamp, params byte[][] items) => [.. StringBytes("#bundle"), .. Number(0), .. Number(stamp),
         .. items.SelectMany(item => Number(item.Length).Concat(item))];
-    static void Expect(Socket socket, byte[] expected)
+    internal static void Expect(Socket socket, byte[] expected)
     {
         byte[] buffer = new byte[65536];
         int size = socket.Receive(buffer);
@@ -57,15 +63,19 @@ static class Checks
         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Pump();
     }
-    static void Capture(Window window, string name)
+    static RenderTargetBitmap RenderView(FrameworkElement view)
     {
-        window.UpdateLayout();
-        var view = (FrameworkElement)window.Content;
         var bitmap = new RenderTargetBitmap((int)view.ActualWidth, (int)view.ActualHeight, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(view);
+        return bitmap;
+    }
+
+    static void Capture(Window window, string directory, string name)
+    {
+        window.UpdateLayout();
         var png = new PngBitmapEncoder();
-        png.Frames.Add(BitmapFrame.Create(bitmap));
-        using var file = File.Create($"agent_tmp/{name}.png");
+        png.Frames.Add(BitmapFrame.Create(RenderView((FrameworkElement)window.Content)));
+        using var file = File.Create(Path.Combine(directory, $"{name}.png"));
         png.Save(file);
     }
     static void WaitFor(Func<bool> ready, string reason)
@@ -76,11 +86,120 @@ static class Checks
     }
 
     [STAThread]
-    static void Main(string[] args)
+    static int Main(string[] args)
     {
-        var app = new App();
-        app.InitializeComponent();
-        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        if (args.Length > 0 && args[0] == "--ui-child") return UiChecks.RunChild(args);
+        switch (args)
+        {
+            case ["--wpf-smoke"]: Smoke(picture: false); return 0;
+            case ["--picture"]: Smoke(picture: true); return 0;
+            case ["--bench"]: return BenchmarkLoopback(withWindow: true);
+            case ["--bench-engine"]: return BenchmarkLoopback(withWindow: false);
+            case ["--bench-ui"]: BenchmarkUi(); return 0;
+            default: return RunTests(args).GetAwaiter().GetResult();
+        }
+    }
+
+    static async Task<int> RunTests(string[] args)
+    {
+        var builder = await TestApplication.CreateBuilderAsync(args);
+        builder.AddMSTest(() => [typeof(Checks).Assembly]);
+        using var application = await builder.BuildAsync();
+        return await application.RunAsync();
+    }
+
+    internal static DirectoryInfo NewTestDirectory()
+    {
+        var root = typeof(Checks).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .Single(a => a.Key == "ChecksWorkspace").Value!;
+        return Directory.CreateDirectory(Path.Combine(root, $"checks-{Guid.NewGuid():N}"));
+    }
+
+    internal static void RunUiChild(params string[] args)
+    {
+        string outputDirectory = Path.GetDirectoryName(typeof(Checks).Assembly.Location)!;
+        var start = new ProcessStartInfo(Path.Combine(outputDirectory, "Checks.exe"))
+        {
+            UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start WPF checks");
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        bool timedOut = !process.WaitForExit(15000);
+        if (timedOut && !process.HasExited) process.Kill(entireProcessTree: true);
+        Check(Task.WhenAll(output, errors).Wait(TimeSpan.FromSeconds(2)), $"WPF child output did not close ({args[0]})");
+        Check(!timedOut && process.ExitCode == 0, $"WPF child {args[0]} {(timedOut ? "timed out" : $"exited with code {process.ExitCode}")}" +
+            $"\n{output.Result}\n{errors.Result}");
+    }
+
+    static void InitializeWpf()
+    {
+        _ = new Application
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown,
+            Resources = new ResourceDictionary
+            {
+                MergedDictionaries =
+                {
+                    new Wpf.Ui.Markup.ThemesDictionary { Theme = ApplicationTheme.Dark },
+                    new ResourceDictionary { Source = new Uri("/OscRouter;component/AppResources.xaml", UriKind.Relative) },
+                },
+            },
+        };
+    }
+
+    static void CheckTheme(MainWindow window, bool dark)
+    {
+        Check(ApplicationThemeManager.GetAppTheme() == (dark ? ApplicationTheme.Dark : ApplicationTheme.Light), "Unexpected application theme");
+        Check((((SolidColorBrush)window.Paths.Background).Color.R < 128) == dark, "Table did not change with theme");
+        Check((((SolidColorBrush)window.Counters.Foreground).Color.R > 128) == dark, "Status bar contrast lost");
+        Check(window.ThemeButton.ActualWidth >= 90, "Theme action clipped");
+        Check(((SolidColorBrush)window.TargetAddress.Foreground).Color ==
+            (dark ? ApplicationAccentColorManager.SecondaryAccent : ApplicationAccentColorManager.PrimaryAccent), "Wrong accent for current theme");
+    }
+
+    internal static void CheckProductionTheme(MainWindow window, int inputPort)
+    {
+        using var sender = Local();
+        sender.SendTo(Packet("/theme/check", 42), new IPEndPoint(IPAddress.Loopback, inputPort));
+        var grid = window.Paths;
+        WaitFor(() => grid.Items.Count == 1, "Theme check needs a visible OSC row");
+        void CheckRenderedTheme(bool dark)
+        {
+            CheckTheme(window, dark);
+            grid.SelectedIndex = -1;
+            grid.UpdateLayout();
+            var row = (DataGridRow)grid.ItemContainerGenerator.ContainerFromIndex(0);
+            int x = (int)(grid.Columns[0].ActualWidth * .75);
+            int y = (int)row.TranslatePoint(new Point(0, row.ActualHeight / 2), grid).Y;
+            byte[] pixel = new byte[4];
+            byte RedAt(RenderTargetBitmap image, int sampleY)
+            {
+                image.CopyPixels(new Int32Rect(x, sampleY, 1, 1), pixel, 4, 0);
+                return pixel[2];
+            }
+            var image = RenderView(grid);
+            byte header = RedAt(image, 10);
+            byte background = RedAt(image, y);
+            Check((header < 128) == dark && (background < 128) == dark,
+                $"Rendered header and row did not follow theme (dark={dark}, header={header}, row={background})");
+            grid.SelectedIndex = 0;
+            grid.UpdateLayout();
+            byte selected = RedAt(RenderView(grid), y);
+            Check((selected < 128) == dark && selected != background,
+                $"Rendered row did not show selection (dark={dark}, unselected={background}, selected={selected})");
+        }
+        CheckRenderedTheme(dark: true);
+        Click(window.ThemeButton);
+        CheckRenderedTheme(dark: false);
+        Click(window.ThemeButton);
+        CheckRenderedTheme(dark: true);
+    }
+
+    static void Smoke(bool picture)
+    {
+        InitializeWpf();
         using var main = Local();
         using var mirror = Local();
         using var other = Local();
@@ -94,40 +213,34 @@ static class Checks
         var config = new Settings([new(a.Port), new(b.Port)], Destination(main),
             [new(0, Match.通配, "/avatar/*/Eye*", copy), new(a.Port, Match.精确, Eye, copy),
              new(a.Port, Match.前缀, "/avatar/parameters/Eye", Destination(other))], new());
-        if (args.Contains("--bench")) config = config with { Copies = [config.Copies[0]] };
         using var router = new Router(config);
         port1.Dispose();
         port2.Dispose();
-        Directory.CreateDirectory("agent_tmp");
-        string file = Path.GetFullPath($"agent_tmp/check-{Guid.NewGuid()}.json");
+        var workspace = NewTestDirectory();
+        string directory = workspace.FullName;
+        string file = Path.Combine(directory, "router.json");
         try
         {
             var window = new MainWindow(router, file);
             window.Show();
             Pump();
             Check(router.Active == 2, "Both listeners must start");
-            if (args.Contains("--bench"))
-            {
-                Benchmark(main, mirror, sender, sender2, a, b);
-                window.Close();
-                return;
-            }
             const string personalize = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
             bool windowsDark = Microsoft.Win32.Registry.GetValue(personalize, "AppsUseLightTheme", 1) is 0;
-            void CheckTheme(bool dark)
-            {
-                Check(ApplicationThemeManager.GetAppTheme() == (dark ? ApplicationTheme.Dark : ApplicationTheme.Light), "Unexpected application theme");
-                Check((((SolidColorBrush)window.Paths.Background).Color.R < 128) == dark, "Table did not change with theme");
-                Check((((SolidColorBrush)window.Counters.Foreground).Color.R > 128) == dark, "Status bar contrast lost");
-                Check(window.ThemeButton.ActualWidth >= 90, "Theme action clipped");
-                Check(((SolidColorBrush)window.TargetAddress.Foreground).Color ==
-                    (dark ? ApplicationAccentColorManager.SecondaryAccent : ApplicationAccentColorManager.PrimaryAccent), "Wrong accent for current theme");
-            }
             Check(window.FollowSystem.IsChecked == true, "Default mode must follow Windows");
-            CheckTheme(windowsDark);
+            CheckTheme(window, windowsDark);
             File.WriteAllText(file, """{"Inputs":[{"Port":9100}],"Main":{"Host":"127.0.0.1","Port":9000},"Copies":[],"Trusted":{}}""", Encoding.UTF8);
             Check(Settings.Load(file).DarkMode == null, "Old settings should follow Windows");
             Check(!Settings.Load(file).CloseToTray && window.CloseToTray.IsChecked == false, "Close must exit by default");
+            void CheckRendering(MainWindow current, bool enabled)
+            {
+                var mode = enabled ? RenderMode.Default : RenderMode.SoftwareOnly;
+                Check(current.GpuRendering.IsChecked == enabled && Settings.Load(file).UseGpuRendering == enabled &&
+                    RenderOptions.ProcessRenderMode == mode &&
+                    PresentationSource.FromVisual(current)?.CompositionTarget is HwndTarget target && target.RenderMode == mode,
+                    "Saved GPU preference, checkbox and live render target disagree");
+            }
+            CheckRendering(window, true);
             File.Delete(file);
             var accentKey = SystemColors.AccentColorKey;
             var system = SystemColors.AccentColor;
@@ -141,7 +254,7 @@ static class Checks
             Check(ApplicationAccentColorManager.SystemAccent == system &&
                 ((SolidColorBrush)window.FindResource("SelectionTint")).Color == ((SolidColorBrush)window.TargetAddress.Foreground).Color,
                 "Windows accent not restored across controls");
-            CheckTheme(windowsDark);
+            CheckTheme(window, windowsDark);
             Check(Settings.Load(file).Main == new Target("127.0.0.1", 9000) && Settings.Load(file).Inputs.Single() == new Input(9100), "Default endpoints");
             var wildcard = config.Copies[0].Compile();
             Check(wildcard(Eye) && !wildcard("/avatar/a/b/Eye") && !wildcard("/avatar/x/eyeLeft") &&
@@ -153,8 +266,10 @@ static class Checks
                 try { router.Apply(bad); throw new InvalidOperationException("Unsafe settings accepted"); }
                 catch (ArgumentException) { }
             }
-            try { router.Apply(config with { Inputs = [.. config.Inputs, new(Port(sender))] }); throw new InvalidOperationException("Occupied port accepted"); }
-            catch (IOException) { }
+            var occupied = Port(sender);
+            router.Apply(config with { Inputs = [.. config.Inputs, new(occupied)] }, saveTo: null);
+            Check(router.Active == 2 && router.PortErrors.ContainsKey(occupied), "Occupied port was not isolated");
+            router.Apply(config);
             var eye = Packet(Eye, 42);
             byte[] chat = [.. StringBytes("/chatbox/input"), .. StringBytes(",sTF"), .. StringBytes("测试")];
             var mixed = Bundle(1, chat, Bundle(2, eye, chat));
@@ -164,32 +279,40 @@ static class Checks
             Expect(other, Bundle(1, Bundle(2, eye)));
             sender2.SendTo(eye, a);
             Expect(main, eye); Expect(mirror, eye); Expect(other, eye);
-            sender2.SendTo(eye, b);
-            Expect(main, eye); Expect(mirror, eye);
             var grid = window.Paths;
             MainWindow.PathRow Row(int index) => (MainWindow.PathRow)grid.Items[index];
-            WaitFor(() => grid.Items.Count == 2 && Row(1).State.Contains("拆分"), "Same-port conflict missing");
-            Check(Row(0).Value == "测试 true false" && Row(1).Value == "42" && Row(1).Count == 2, "Monitor values and counts");
+            WaitFor(() => grid.Items.Count == 2 && Row(1).Count == 2, "Missing monitor update after sender port rollover");
+            Check(!Row(1).State.Contains("拆分"), "One sender port change must not be a conflict");
+            grid.SelectedIndex = 1;
+            sender.SendTo(eye, a);
+            Expect(main, eye); Expect(mirror, eye); Expect(other, eye);
+            WaitFor(() => Row(1).Count == 3 && Row(1).State.Contains("拆分"), "Alternating sender conflict missing");
+            Check(!window.TrustButton.IsEnabled, "Trust must not be offered for a same-input-only conflict");
+            Check(Row(0).Value == "测试 true false" && Row(1).Value == "42", "Monitor argument previews");
+            sender2.SendTo(eye, b);
+            Expect(main, eye); Expect(mirror, eye);
             Check(window.Activity.Text == "正在接收", "Live activity indicator missing");
             window.Inputs.SelectedIndex = 1;
             WaitFor(() => grid.Items.Count == 1 && Row(0).State == "多入口冲突", "Cross-port conflict missing");
+            grid.SelectedIndex = 0;
+            Check(window.TrustButton.IsEnabled, "Trust must be offered for a cross-input conflict");
             window.Inputs.SelectedIndex = 0;
             grid.SelectedIndex = 1;
             Pump();
-            if (args.Contains("--picture")) Capture(window, windowsDark ? "dark" : "light");
+            if (picture) Capture(window, directory, windowsDark ? "dark" : "light");
             Click(window.ThemeButton);
-            CheckTheme(!windowsDark);
+            CheckTheme(window, !windowsDark);
             Check(window.Notice.Foreground == window.FindResource("SystemFillColorCautionBrush"), "Conflict color did not change with theme");
             Check(window.FollowSystem.IsChecked == false && Settings.Load(file).DarkMode == !windowsDark, "Manual selection not saved");
             Check(grid.SelectedIndex == 1 && router.Active == 2, "Theme switch reset monitor");
-            if (args.Contains("--picture")) Capture(window, windowsDark ? "light" : "dark");
+            if (picture) Capture(window, directory, windowsDark ? "light" : "dark");
             Click(window.ThemeButton);
-            CheckTheme(windowsDark);
+            CheckTheme(window, windowsDark);
             Click(window.ThemeButton);
             window.FollowSystem.IsChecked = true;
             window.FollowSystem.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             Pump();
-            CheckTheme(windowsDark);
+            CheckTheme(window, windowsDark);
             Check(Settings.Load(file).DarkMode == null, "Automatic selection not saved");
             window.Search.Text = "not-found";
             Check(grid.Items.Count == 0, "Nonmatching paths still visible");
@@ -209,13 +332,13 @@ static class Checks
                 fields[1].SelectedItem = Match.通配;
                 text[0].Text = "/avatar/*/Eye*";
                 text[2].Text = copy.Port.ToString();
-                if (args.Contains("--picture")) Capture(dialog, "rule");
+                if (picture) Capture(dialog, directory, "rule");
                 var save = form.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single(b => b.IsDefault);
                 save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             }, DispatcherPriority.ApplicationIdle);
             Click(window.CopyButton);
             Check(router.Settings.Copies.SequenceEqual(config.Copies) && window.Rules.Items.Count == 3 && window.Rules.IsVisible, "Duplicate rule from UI");
-            if (args.Contains("--picture")) Capture(window, "rules");
+            if (picture) Capture(window, directory, "rules");
             window.Navigation.SelectedIndex = 0;
             window.Search.Clear();
             grid.SelectedIndex = 1;
@@ -244,6 +367,22 @@ static class Checks
             sender.SendTo(chat, a);
             Expect(main, chat);
             Check(router.Invalid == 3 && !other.Poll(20000, SelectMode.SelectRead) && !mirror.Poll(20000, SelectMode.SelectRead), "Malformed packet or scoped rule leaked");
+
+            // Cached hits and misses must stay case-sensitive, even after saturation and a live rule change.
+            var upper = Packet("/avatar/parameters/Eye左", 1);
+            var lower = Packet("/avatar/parameters/eye左", 2);
+            var longName = Packet(Eye + new string('x', 300), 3);
+            var many = Enumerable.Range(0, 520).Select(i => Packet(Eye + i, i)).ToArray();
+            var full = Bundle(3, [upper, lower, .. many, longName, lower, upper]);
+            sender2.SendTo(full, b);
+            Expect(main, full);
+            Expect(mirror, Bundle(3, [upper, .. many, longName, upper]));
+            router.Apply(config with { Copies = [new(0, Match.通配, "/avatar/*/eye*", copy)] });
+            var changed = Bundle(4, upper, lower);
+            sender2.SendTo(changed, b);
+            Expect(main, changed);
+            Expect(mirror, Bundle(4, lower));
+
             router.Apply(config with { Inputs = [new(a.Port)] });
             Check(router.Active == 1 && router.Traffic.Read(b.Port).Length == 0, "Removed port still present");
             router.Apply(config);
@@ -261,13 +400,17 @@ static class Checks
                 Pump();
                 Check(window.IsVisible && window.WindowState == WindowState.Normal, "Taskbar restore failed");
             }
+            window.GpuRendering.IsChecked = false;
+            window.GpuRendering.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Pump();
+            CheckRendering(window, false);
             CheckTaskbarMinimize();
             var menu = window.Tray.Menu!.Items.OfType<MenuItem>().ToArray();
             window.CloseToTray.IsChecked = true;
             window.CloseToTray.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             Check(Settings.Load(file).CloseToTray, "Close-to-tray selection not saved");
             CheckTaskbarMinimize();
-            if (args.Contains("--picture")) Capture(window, "close-to-tray");
+            if (picture) Capture(window, directory, "close-to-tray");
             titleBar.TemplateButtonCommand.Execute(Wpf.Ui.Controls.TitleBarButtonType.Close);
             WaitFor(() => !window.IsVisible && window.Tray.IsRegistered, "Checked close did not hide to tray");
             sender2.SendTo(eye, b);
@@ -283,69 +426,42 @@ static class Checks
             reopened.Show();
             Pump();
             Check(reopened.CloseToTray.IsChecked == true && reopened.Tray.IsRegistered, "Saved close behavior lost on reopen");
+            CheckRendering(reopened, false);
+            reopened.GpuRendering.IsChecked = true;
+            reopened.GpuRendering.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Pump();
+            CheckRendering(reopened, true);
+            Check(reopened.CloseToTray.IsChecked == true && router.Active == 2, "GPU toggle disturbed tray or listeners");
+            WaitFor(() => reopened.Activity.Text == "监听中", "Activity never expired after the last packet");
+            var wake = Packet("/test/wake", 81);
+            sender.SendTo(wake, a);
+            Expect(main, wake);
+            WaitFor(() => reopened.Activity.Text == "正在接收" && reopened.Paths.Items.OfType<MainWindow.PathRow>()
+                .Any(r => r.Path == "/test/wake" && r.Value == "81"), "First packet after idle did not refresh the monitor");
             reopened.CloseToTray.IsChecked = false;
             reopened.CloseToTray.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             reopened.Close();
             Check(!reopened.IsVisible && !reopened.Tray.IsRegistered && !Settings.Load(file).CloseToTray, "Unchecked close must exit");
             Console.WriteLine("PASS: WPF monitor, search, rule editor, conflicts, trust/undo, minimize, close-to-tray, background forwarding, restore/exit, unchecked close, saved settings, scoped outputs, nested bundles, malformed packets, loop/port guards and live rebind");
         }
-        finally { File.Delete(file); }
+        finally
+        {
+            if (picture)
+            {
+                File.Delete(file);
+                Console.WriteLine($"Pictures: {directory}");
+            }
+            else workspace.Delete(recursive: true);
+        }
     }
+}
 
-    static void Benchmark(Socket main, Socket mirror, Socket first, Socket second, IPEndPoint a, IPEndPoint b)
-    {
-        const int total = 20000;
-        var sent = new long[total];
-        long[] Receive(Socket socket)
-        {
-            var times = new long[total];
-            var data = new byte[128];
-            for (int i = 0; i < total; i++)
-            {
-                int size;
-                try { size = socket.Receive(data); }
-                catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut) { break; }
-                long received = Stopwatch.GetTimestamp();
-                int id = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(size - 4));
-                Check(times[id] == 0, "Duplicate delivery");
-                times[id] = received;
-            }
-            return times;
-        }
-        var primary = Task.Factory.StartNew(() => Receive(main), TaskCreationOptions.LongRunning);
-        var copies = Task.Factory.StartNew(() => Receive(mirror), TaskCreationOptions.LongRunning);
-        var send = Task.Factory.StartNew(() =>
-        {
-            var packet = Packet(Eye, 0);
-            long step = Stopwatch.Frequency / 10000;
-            long next = Stopwatch.GetTimestamp();
-            for (int i = 0; i < total; i++)
-            {
-                BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(packet.Length - 4), i);
-                while (Stopwatch.GetTimestamp() < next) Thread.SpinWait(8);
-                sent[i] = Stopwatch.GetTimestamp();
-                if (i % 2 == 0) first.SendTo(packet, a); else second.SendTo(packet, b);
-                // Never catch up a long scheduling pause with a packet flood.
-                next = Math.Max(next + step, sent[i] - 3 * step);
-            }
-        }, TaskCreationOptions.LongRunning);
-        var timeout = Stopwatch.StartNew();
-        while (!(send.IsCompleted && primary.IsCompleted && copies.IsCompleted))
-        {
-            Check(timeout.Elapsed.TotalSeconds < 6, "Benchmark deadline");
-            Pump(); Thread.Sleep(1);
-        }
-        send.GetAwaiter().GetResult();
-        double seconds = (sent[^1] - sent[0]) / (double)Stopwatch.Frequency;
-        Console.WriteLine($"Loopback: {total} sent / {seconds:F4} s = {(total - 1) / seconds:F0} messages/s");
-        bool Report(string label, long[] times)
-        {
-            var delays = times.Select((t, i) => (t - sent[i]) * 1000.0 / Stopwatch.Frequency).Where(t => t >= 0).Order().ToArray();
-            Check(delays.Length != 0, "No packets received");
-            double p99 = delays[(int)Math.Ceiling(delays.Length * .99) - 1];
-            Console.WriteLine($"{label}: received={delays.Length} lost={total - delays.Length} P50={delays[delays.Length / 2]:F4} ms P99={p99:F4} ms");
-            return delays.Length == total && p99 < 2;
-        }
-        Check(Report("main", primary.Result) & Report("copy", copies.Result), "Loss or P99 target missed");
-    }
+[TestClass]
+public sealed class WpfSmokeChecks
+{
+    [TestMethod]
+    public void MonitorRulesPreferencesAndTray() => Checks.RunUiChild("--wpf-smoke");
+
+    [TestMethod]
+    public void ProductionWindowSwitchesThemeInBothDirections() => UiChecks.RunWindow("theme");
 }

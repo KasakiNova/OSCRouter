@@ -1,95 +1,227 @@
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace OscRouter;
 
-readonly record struct Reading(string Path, string Value, long Count, DateTime Last, bool Shared, bool MultipleSenders);
+readonly record struct Reading(string Path, Preview Preview, long Count, DateTime LastUtc, long LastTick,
+    bool Shared, bool MultipleSenders, bool HadConflict)
+{
+    public DateTime Last => LastUtc.ToLocalTime();
+    public string Value => Preview.Value;
+}
+
+// Reuse the receive-side buffer until a snapshot shares it with the UI.
+sealed class Preview
+{
+    byte[] data = [];
+    int length;
+    string? value;
+    public bool Published;
+
+    public void Set(ReadOnlySpan<byte> arguments)
+    {
+        length = arguments.Length;
+        if (length > 4096) return;
+        if (data.Length < length) data = new byte[length];
+        arguments.CopyTo(data);
+    }
+
+    public string Value
+    {
+        get
+        {
+            if (value != null) return value;
+            if (length > 4096) return value = $"参数 {length} B（省略预览）";
+            var text = new StringBuilder();
+            Osc.Arguments(data.AsSpan(0, length), text);
+            return value = text.ToString();
+        }
+    }
+}
 
 sealed class Traffic
 {
-    sealed class Entry(string path)
+    const int Window = 10000;
+
+    sealed class Entry(string path, List<Entry> peers)
     {
         public readonly string Path = path;
-        public long Count, Tick, SharedUntil, MultipleUntil;
-        public ulong Sender;
-        public DateTime Last;
-        public byte[] Data = [];
-        public int Length;
-        public string? Value;
+        public readonly List<Entry> Peers = peers;
+        public long Count, Tick, MultipleUntil;
+        public ulong Sender, Previous;
+        public long PreviousTick;
+        public DateTime LastUtc;
+        public volatile bool HadConflict;
+        public Preview Preview = new();
 
-        public Reading Read(long now)
+        public bool Shared(long now)
         {
-            lock (this)
+            if (!HadConflict || now - Tick > Window) return false;
+            lock (Peers)
+                foreach (var peer in Peers)
+                    if (peer != this && now - Volatile.Read(ref peer.Tick) <= Window) return true;
+            return false;
+        }
+
+        public void Record(ulong sender, ReadOnlySpan<byte> arguments, long now, DateTime utc)
+        {
+            // The low 32 bits identify the IP. A single same-IP port change may just be a restart.
+            if (Count != 0 && Sender != sender)
             {
-                if (Value == null)
+                if (now - Tick <= Window && ((uint)Sender != (uint)sender ||
+                    (Previous == sender && now - PreviousTick <= Window)))
                 {
-                    var text = new StringBuilder();
-                    Osc.Arguments(Data.AsSpan(0, Length), text);
-                    Value = text.Length >= 256 ? text.ToString(0, 256) + "…" : text.ToString();
+                    MultipleUntil = now + Window;
+                    HadConflict = true;
                 }
-                return new(Path, Value, Count, Last, SharedUntil > now, MultipleUntil > now);
+                Previous = Sender;
+                PreviousTick = Tick;
             }
+            Sender = sender;
+            Count++;
+            Volatile.Write(ref Tick, now);
+            LastUtc = utc;
+            if (Preview.Published) Preview = new();
+            Preview.Set(arguments);
         }
     }
 
-    readonly Dictionary<int, Dictionary<string, Entry>> ports = [];
-    readonly Dictionary<string, Entry> latest = new(StringComparer.Ordinal);
-    readonly Lock gate = new();
+    sealed class Port
+    {
+        public readonly Dictionary<string, LinkedListNode<Entry>> Rows = new(StringComparer.Ordinal);
+        public readonly LinkedList<Entry> Recent = new();
+        public long Omitted;
+        public bool Removed;
+    }
+
+    readonly ConcurrentDictionary<int, Port> ports = new();
+    readonly Dictionary<string, List<Entry>> paths = new(StringComparer.Ordinal);
     public long NotDisplayed;
+
+    // Only membership changes need the cross-port index, not repeated packets.
+    Entry Add(string path)
+    {
+        lock (paths)
+        {
+            if (!paths.TryGetValue(path, out var peers)) paths[path] = peers = [];
+            var row = new Entry(path, peers);
+            lock (peers)
+            {
+                if (peers.Count != 0)
+                {
+                    row.HadConflict = true;
+                    foreach (var peer in peers) peer.HadConflict = true;
+                }
+                peers.Add(row);
+            }
+            return row;
+        }
+    }
+
+    void Unlink(Entry row)
+    {
+        lock (paths)
+        lock (row.Peers)
+        {
+            row.Peers.Remove(row);
+            if (row.Peers.Count == 0) paths.Remove(row.Path);
+        }
+    }
 
     public void Record(int port, ulong sender, string path, ReadOnlySpan<byte> arguments)
     {
-        lock (gate)
+        var state = ports.GetOrAdd(port, static _ => new());
+        lock (state)
+            if (!state.Removed) Record(state, sender, path, arguments, Environment.TickCount64, DateTime.UtcNow);
+    }
+
+    public void RecordBatch(int port, ulong sender, List<Message> messages, ReadOnlySpan<byte> packet)
+    {
+        var state = ports.GetOrAdd(port, static _ => new());
+        lock (state)
         {
-            if (!ports.TryGetValue(port, out var rows)) ports[port] = rows = new(StringComparer.Ordinal);
-            if (!rows.TryGetValue(path, out var row))
-            {
-                // A stream of unique LAN paths must not consume unbounded memory.
-                if (rows.Count >= 4096 || path.Length > 2048) { NotDisplayed++; return; }
-                rows[path] = row = new(path);
-            }
+            if (state.Removed) return;
             long now = Environment.TickCount64;
-            if (latest.TryGetValue(path, out var prior) && prior != row && now - prior.Tick <= 3000)
-            {
-                lock (prior) prior.SharedUntil = now + 3000;
-                lock (row) row.SharedUntil = now + 3000;
-            }
-            latest[path] = row;
-            lock (row)
-            {
-                if (row.Count != 0 && row.Sender != sender && now - row.Tick <= 3000)
-                    row.MultipleUntil = now + 3000;
-                row.Sender = sender;
-                row.Count++;
-                row.Tick = now;
-                row.Last = DateTime.Now;
-                row.Value = null;
-                if (arguments.Length > 4096)
-                {
-                    row.Value = $"参数 {arguments.Length} B（省略预览）";
-                    return;
-                }
-                if (row.Data.Length < arguments.Length) row.Data = new byte[arguments.Length];
-                arguments.CopyTo(row.Data);
-                row.Length = arguments.Length;
-            }
+            var utc = DateTime.UtcNow;
+            foreach (var m in messages)
+                Record(state, sender, m.Path, packet[m.Arguments..m.End], now, utc);
         }
+    }
+
+    void Record(Port state, ulong sender, string path, ReadOnlySpan<byte> arguments, long now, DateTime utc)
+    {
+        if (!state.Rows.TryGetValue(path, out var node))
+        {
+            if (path.Length > 2048 || state.Rows.Count >= 4096)
+            {
+                state.Omitted++;
+                Interlocked.Increment(ref NotDisplayed);
+                if (path.Length > 2048) return;
+                var oldest = state.Recent.First!.Value;
+                state.Recent.RemoveFirst();
+                state.Rows.Remove(oldest.Path);
+                Unlink(oldest);
+            }
+            state.Rows[path] = node = state.Recent.AddLast(Add(path));
+        }
+        else if (node != state.Recent.Last)
+        {
+            state.Recent.Remove(node);
+            state.Recent.AddLast(node);
+        }
+        node.Value.Record(sender, arguments, now, utc);
     }
 
     public Reading[] Read(int port)
     {
-        Entry[] entries;
-        lock (gate) entries = ports.TryGetValue(port, out var rows) ? [.. rows.Values] : [];
-        long now = Environment.TickCount64;
-        return Array.ConvertAll(entries, e => e.Read(now));
+        if (!ports.TryGetValue(port, out var state)) return [];
+        lock (state)
+        {
+            long now = Environment.TickCount64;
+            var result = new Reading[state.Rows.Count];
+            int i = 0;
+            foreach (var node in state.Rows.Values)
+            {
+                var row = node.Value;
+                row.Preview.Published = true;
+                result[i++] = new(row.Path, row.Preview, row.Count, row.LastUtc, row.Tick,
+                    row.Shared(now), row.MultipleUntil > now, row.HadConflict);
+            }
+            return result;
+        }
+    }
+
+    public bool HasConflict(int port, IReadOnlyDictionary<string, int> trusted)
+    {
+        if (!ports.TryGetValue(port, out var state)) return false;
+        lock (state)
+        {
+            long now = Environment.TickCount64;
+            foreach (var node in state.Rows.Values)
+            {
+                var row = node.Value;
+                if (!row.HadConflict) continue;
+                int owner = trusted.GetValueOrDefault(row.Path);
+                if (owner != 0 && owner != port) continue;
+                if (row.MultipleUntil > now || (owner == 0 && row.Shared(now))) return true;
+            }
+            return false;
+        }
     }
 
     public void Remove(int port)
     {
-        lock (gate)
+        if (!ports.TryRemove(port, out var state)) return;
+        lock (state)
         {
-            if (!ports.Remove(port, out var rows)) return;
-            foreach (var row in rows.Values)
-                if (latest.GetValueOrDefault(row.Path) == row) latest.Remove(row.Path);
+            state.Removed = true;
+            foreach (var row in state.Recent) Unlink(row);
+            Interlocked.Add(ref NotDisplayed, -state.Omitted);
         }
+    }
+
+    public void Clear()
+    {
+        foreach (var port in ports.Keys) Remove(port);
     }
 }

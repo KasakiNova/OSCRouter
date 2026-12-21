@@ -5,8 +5,13 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../OscRouter.csproj" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
+    <ProjectReference Include="../OscRouter.csproj" AdditionalProperties="OscRouterTestBuild=true" />
+    <AssemblyMetadata Include="ChecksWorkspace" Value="$(MSBuildProjectDirectory)/../agent_tmp" />
   </ItemGroup>
 </Project>

@@ -1,30 +1,75 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Text;
+using System.Text.Unicode;
 
 namespace OscRouter;
 
 readonly record struct Message(string Path, int Arguments, int End);
 
-static class Osc
+sealed class Osc
 {
-    static int StringSize(ReadOnlySpan<byte> bytes)
+    internal const int CachedPaths = 512;
+    internal const int MaxCachedLength = 256;
+
+    // Keep repeated names per input without interning unbounded LAN data.
+    readonly HashSet<string> paths = new(StringComparer.Ordinal);
+
+    public static bool ValidPath(string path, bool wildcard = false)
     {
-        int end = bytes.IndexOf((byte)0);
+        if (string.IsNullOrEmpty(path) || path[0] != '/') return false;
+        foreach (char c in path)
+            if (char.IsControl(c) || c is ' ' or '#' or ',' or '?' or '[' or ']' or '{' or '}' ||
+                (c == '*' && !wildcard)) return false;
+        return true;
+    }
+
+    string DecodePath(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length > MaxCachedLength * 3) return Encoding.UTF8.GetString(bytes);
+        Span<char> chars = stackalloc char[bytes.Length];
+        var name = chars[..Encoding.UTF8.GetChars(bytes, chars)];
+        return paths.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out var path) ? path : new string(name);
+    }
+
+    static int StringSize(ReadOnlySpan<byte> bytes, out int end)
+    {
+        end = bytes.IndexOf((byte)0);
         int size = (end + 4) & ~3;
         return end < 0 || size > bytes.Length || bytes[end..size].ContainsAnyExcept((byte)0) ? 0 : size;
     }
 
     // Parse the complete datagram before exposing any part to the monitor or outputs.
-    public static bool Parse(ReadOnlySpan<byte> packet, List<Message> messages, int offset = 0, int depth = 0)
+    public bool Parse(ReadOnlySpan<byte> packet, List<Message> messages)
+    {
+        int start = messages.Count;
+        if (!ParseElement(packet, messages, 0, 0))
+        {
+            messages.RemoveRange(start, messages.Count - start);
+            return false;
+        }
+        for (int i = start; i < messages.Count; i++)
+        {
+            var path = messages[i].Path;
+            if (path.Length > MaxCachedLength) continue;
+            if (paths.Count == CachedPaths && !paths.Contains(path)) paths.Clear();
+            paths.Add(path);
+        }
+        return true;
+    }
+
+    bool ParseElement(ReadOnlySpan<byte> packet, List<Message> messages, int offset, int depth)
     {
         if (packet.Length < 4 || packet.Length % 4 != 0 || depth > 32) return false;
         if (packet[0] == '/')
         {
-            int size = StringSize(packet);
+            int size = StringSize(packet, out int end);
             if (size == 0 || !Arguments(packet[size..], null)) return false;
-            var name = packet[..packet.IndexOf((byte)0)];
-            if (!System.Text.Unicode.Utf8.IsValid(name) || name.ContainsAnyInRange((byte)0, (byte)31)) return false;
-            messages.Add(new(Encoding.UTF8.GetString(name), offset + size, offset + packet.Length));
+            var name = packet[..end];
+            if (!Utf8.IsValid(name)) return false;
+            var path = DecodePath(name);
+            if (!ValidPath(path)) return false;
+            messages.Add(new(path, offset + size, offset + packet.Length));
             return true;
         }
         if (packet.Length < 16 || !packet.StartsWith("#bundle\0"u8)) return false;
@@ -34,19 +79,31 @@ static class Osc
             int length = BinaryPrimitives.ReadInt32BigEndian(packet[pos..]);
             pos += 4;
             if (length <= 0 || length > packet.Length - pos ||
-                !Parse(packet.Slice(pos, length), messages, offset + pos, depth + 1)) return false;
+                !ParseElement(packet.Slice(pos, length), messages, offset + pos, depth + 1)) return false;
             pos += length;
         }
         return true;
+    }
+
+    const int PreviewLength = 256;
+
+    static void AppendString(StringBuilder text, ReadOnlySpan<byte> bytes)
+    {
+        // Decode one extra scalar so an exact fit and a split surrogate pair differ.
+        Span<char> chars = stackalloc char[PreviewLength + 2];
+        Utf8.ToUtf16(bytes, chars, out _, out int written);
+        foreach (char c in chars[..written])
+            text.Append(char.IsControl(c) ? ' ' : c);
     }
 
     // Only the monitor formats values. Routing keeps the original type tags and bytes.
     public static bool Arguments(ReadOnlySpan<byte> data, StringBuilder? text)
     {
         if (data.IsEmpty) return true;
-        int size = StringSize(data);
+        if (data.Length % 4 != 0) return false;
+        int size = StringSize(data, out int end);
         if (size == 0 || data[0] != ',') return false;
-        var tags = data[1..data.IndexOf((byte)0)];
+        var tags = data[1..end];
         data = data[size..];
         int arrays = 0;
         foreach (char tag in tags)
@@ -56,7 +113,7 @@ static class Osc
                 'i' or 'f' or 'c' or 'm' or 'r' => 4,
                 'd' or 'h' or 't' => 8,
                 'T' or 'F' or 'I' or 'N' or '[' or ']' => 0,
-                's' or 'S' => StringSize(data),
+                's' or 'S' => StringSize(data, out end),
                 'b' when data.Length >= 4 => 4,
                 _ => -1
             };
@@ -69,23 +126,29 @@ static class Osc
                 if (bytes < 0 || bytes > data.Length - 4) return false;
                 size += (bytes + 3) & ~3;
             }
-            if (text != null && text.Length < 256)
+            if (tag is 's' or 'S' && !Utf8.IsValid(data[..end])) return false;
+            if (text != null && text.Length <= PreviewLength)
             {
                 if (text.Length > 0) text.Append(' ');
-                text.Append(tag switch
+                if (tag is 's' or 'S') AppendString(text, data[..end]);
+                else text.Append(tag switch
                 {
-                    'i' => BinaryPrimitives.ReadInt32BigEndian(data).ToString(),
-                    'f' => BinaryPrimitives.ReadSingleBigEndian(data).ToString("G7"),
-                    'h' => BinaryPrimitives.ReadInt64BigEndian(data).ToString(),
-                    'd' => BinaryPrimitives.ReadDoubleBigEndian(data).ToString("G12"),
-                    't' => BinaryPrimitives.ReadUInt64BigEndian(data).ToString(),
-                    's' or 'S' => Encoding.UTF8.GetString(data[..Math.Min(256, data.IndexOf((byte)0))]),
+                    'i' => BinaryPrimitives.ReadInt32BigEndian(data).ToString(CultureInfo.InvariantCulture),
+                    'f' => BinaryPrimitives.ReadSingleBigEndian(data).ToString("G7", CultureInfo.InvariantCulture),
+                    'h' => BinaryPrimitives.ReadInt64BigEndian(data).ToString(CultureInfo.InvariantCulture),
+                    'd' => BinaryPrimitives.ReadDoubleBigEndian(data).ToString("G12", CultureInfo.InvariantCulture),
+                    't' => BinaryPrimitives.ReadUInt64BigEndian(data).ToString(CultureInfo.InvariantCulture),
                     'b' => $"Blob ({BinaryPrimitives.ReadInt32BigEndian(data)} B)",
                     'T' => "true", 'F' => "false", 'N' => "null", 'I' => "∞",
                     '[' or ']' => tag.ToString(), _ => Convert.ToHexString(data[..size])
                 });
             }
             data = data[size..];
+        }
+        if (text is { Length: > PreviewLength })
+        {
+            text.Length = char.IsHighSurrogate(text[PreviewLength - 1]) ? PreviewLength - 1 : PreviewLength;
+            text.Append('…');
         }
         return data.IsEmpty && arrays == 0;
     }
