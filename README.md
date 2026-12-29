@@ -61,7 +61,7 @@
 
 ## 从源码运行
 
-在 Windows 上安装 .NET 10 SDK，在仓库根目录按需执行：
+界面使用 WinUI 3，采用系统默认的硬件加速，不再提供软件渲染开关。在 Windows 10 版本 2004 或更高版本（x64）上安装 .NET 10 SDK 和 Windows SDK 10.0.26100，在仓库根目录按需执行：
 
 ```powershell
 # 运行
@@ -74,7 +74,7 @@ dotnet test Checks/Checks.csproj -c Release
 dotnet publish OscRouter.csproj -c Release -p:PublishProfile=SingleFile
 ```
 
-发布产物为 `dist/single/OscRouter.exe`，运行时无需另装 .NET。
+发布产物为 `dist/single/OscRouter.exe`，运行时无需另装 .NET 和 Windows App SDK。首次启动会将运行库解压到用户的临时目录。
 
 ## 许可证
 
