@@ -78,4 +78,4 @@ dotnet publish OscRouter.csproj -c Release -p:PublishProfile=SingleFile
 
 ## 许可证
 
-本项目使用自定义许可证 [MITNC-1.1](LICENCE)（MIT + No Capture License）。该许可证允许符合条件的使用者商用，但不向第 2 条定义的排除对象授予许可。
+本项目使用 [Apache License 2.0](LICENCE)，允许在遵守许可证条款的前提下使用、修改和分发本项目。

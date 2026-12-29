@@ -93,7 +93,7 @@ internal partial class MainWindow
         });
         content.Children.Add(new TextBlock
         {
-            Text = "许可证：MITNC-1.1（MIT + No Capture License）",
+            Text = "许可证：Apache-2.0（Apache License 2.0）",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 20)
         });
         content.Children.Add(new Ui.Button { Content = "关闭", IsCancel = true, MinWidth = 88, HorizontalAlignment = HorizontalAlignment.Right });
