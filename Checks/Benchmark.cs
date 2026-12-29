@@ -3,14 +3,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
 using OscRouter;
 
 static partial class Checks
 {
-    static int BenchmarkLoopback(bool withWindow)
+    static async Task<int> BenchmarkLoopback(bool withWindow)
     {
         using var main = Local();
         using var copy = Local();
@@ -33,19 +30,18 @@ static partial class Checks
         {
             if (withWindow)
             {
-                InitializeWpf();
                 directory = NewTestDirectory();
                 window = new MainWindow(router, Path.Combine(directory.FullName, "router.json"));
-                window.Show();
-                Pump();
+                window.Activate();
+                await Until(() => Visible(window.Paths) && window.Inputs.Items.Count == 2, "Benchmark window did not load");
             }
             else router.Apply(settings, saveTo: null);
             if (router.Active != 2) return BenchmarkFailed("Both benchmark listeners must start");
-            return MeasureLoopback(main, copy, first, second, a, b, withWindow);
+            return await MeasureLoopback(main, copy, first, second, a, b, withWindow);
         }
         finally
         {
-            window?.Close();
+            window?.ExitApplication();
             directory?.Delete(recursive: true);
         }
     }
@@ -56,7 +52,7 @@ static partial class Checks
         return 1;
     }
 
-    static int MeasureLoopback(Socket main, Socket copy, Socket first, Socket second, IPEndPoint a, IPEndPoint b, bool withWindow)
+    static async Task<int> MeasureLoopback(Socket main, Socket copy, Socket first, Socket second, IPEndPoint a, IPEndPoint b, bool withWindow)
     {
         const int rate = 10_000, maxRate = 20_000, total = rate * 2, maxBacklog = 250;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
@@ -113,15 +109,7 @@ static partial class Checks
         bool timedOut;
         try
         {
-            if (withWindow)
-            {
-                while (!finished.IsCompleted && !stop.IsCancellationRequested)
-                {
-                    Pump();
-                    Thread.Sleep(1);
-                }
-            }
-            else Task.WhenAny(finished, Task.Delay(Timeout.Infinite, stop)).GetAwaiter().GetResult();
+            await Task.WhenAny(finished, Task.Delay(Timeout.Infinite, stop));
             timedOut = !finished.IsCompleted || stop.IsCancellationRequested;
         }
         finally
@@ -133,14 +121,14 @@ static partial class Checks
                 copy.Dispose();
                 first.Dispose();
                 second.Dispose();
-                Task.WhenAny(finished, Task.Delay(1000)).GetAwaiter().GetResult();
+                await Task.WhenAny(finished, Task.Delay(1000));
             }
         }
 
         int actualSent = Volatile.Read(ref sentCount);
         double seconds = actualSent > 1 ? (sent[actualSent - 1] - sent[0]) / (double)Stopwatch.Frequency : 0;
         string measuredRate = seconds > 0 ? $"{(actualSent - 1) / seconds:F0} messages/s" : "rate unavailable";
-        Console.WriteLine($"Loopback ({(withWindow ? "WPF" : "engine")}): {actualSent}/{total} sent / {seconds:F4} s = {measuredRate} (target {rate} messages/s)");
+        Console.WriteLine($"Loopback ({(withWindow ? "WinUI" : "engine")}): {actualSent}/{total} sent / {seconds:F4} s = {measuredRate} (target {rate} messages/s)");
         bool Report(string label, long[] times)
         {
             // A worker still unwinding from deadline abort must not race the in-place sort.
@@ -161,95 +149,84 @@ static partial class Checks
         }
         bool delivered = Report("main", mainTimes) & Report("copy", copyTimes);
         if (timedOut) return BenchmarkFailed("Deadline exceeded");
-        finished.GetAwaiter().GetResult();
+        await finished;
         if (Volatile.Read(ref backlogStopped)) return BenchmarkFailed($"Stopped when a sink backlog reached {maxBacklog} packets");
         if (actualSent != total || !delivered)
             return BenchmarkFailed($"Expected {total} sends, zero loss and P99 < 2 ms on both sinks");
         return 0;
     }
 
-    static void BenchmarkUi()
+    static async Task<int> BenchmarkUi()
     {
         const int paths = 4096, updates = 200, rounds = 5;
-        InitializeWpf();
+        byte[] arguments = [.. StringBytes(",i"), .. Number(0)];
+        var names = Enumerable.Range(0, paths).Select(i => $"/avatar/parameters/Bench{i:D4}").ToArray();
+        using var sink = Local();
+        using var reservation = Local();
+        int port = Port(reservation);
+        using var router = new Router(new Settings([new(port)], Destination(sink), [], new()));
+        reservation.Dispose();
         var directory = NewTestDirectory();
+        var window = new MainWindow(router, Path.Combine(directory.FullName, "router.json"));
+        var table = window.Paths;
         try
         {
-            byte[] arguments = [.. StringBytes(",i"), .. Number(0)];
-            foreach (bool gpu in new[] { true, false })
+            window.Activate();
+            await Until(() => router.Active == 1 && Visible(table) && table.Items.Count == 0, "UI benchmark window not ready");
+            foreach (string path in names) router.Traffic.Record(port, 1, path, arguments);
+            async Task<double> MeasureRefresh()
             {
-                var names = Enumerable.Range(0, paths).Select(i => $"/avatar/parameters/Bench{i:D4}").ToArray();
-                using var sink = Local();
-                using var reservation = Local();
-                int port = Port(reservation);
-                using var router = new Router(new Settings([new(port)], Destination(sink), [], new()) { UseGpuRendering = gpu });
-                reservation.Dispose();
-                var window = new MainWindow(router, Path.Combine(directory.FullName, "router.json"));
-                try
-                {
-                    window.Show();
-                    Pump();
-                    Check(router.Active == 1 && window.Paths.IsVisible && window.Paths.Items.Count == 0 &&
-                        PresentationSource.FromVisual(window)?.CompositionTarget is HwndTarget target &&
-                        target.RenderMode == (gpu ? RenderMode.Default : RenderMode.SoftwareOnly), "UI benchmark window not ready");
-                    BinaryPrimitives.WriteInt32BigEndian(arguments.AsSpan(4), 0);
-                    foreach (string path in names) router.Traffic.Record(port, 1, path, arguments);
-                    double MeasureRefresh()
-                    {
-                        long start = Stopwatch.GetTimestamp();
-                        window.RefreshMonitor();
-                        window.UpdateLayout();
-                        Pump();
-                        return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    }
-                    void CheckVisibleRow(int index, string name, int value, int expectedCount)
-                    {
-                        object row = window.Paths.Items[index];
-                        Check(window.Paths.Items.Count == paths && row is MainWindow.PathRow path && path.Path == name && path.Count == expectedCount &&
-                            window.Paths.Columns[0].GetCellContent(row) is TextBlock { IsVisible: true } address && address.Text == name &&
-                            window.Paths.Columns[1].GetCellContent(row) is TextBlock { IsVisible: true } preview &&
-                            preview.Text == value.ToString() &&
-                            window.Paths.Columns[2].GetCellContent(row) is TextBlock { IsVisible: true } count &&
-                            count.Text == expectedCount.ToString(), "UI benchmark did not render the expected path, value and count");
-                    }
-                    double initial = MeasureRefresh();
-                    CheckVisibleRow(0, names[0], 0, 1);
-                    Console.WriteLine($"WPF ({(gpu ? "GPU enabled" : "software")}): {paths} initial={initial:F2} ms (refresh, binding and layout/render dispatch)");
-                    void MeasureBatch(int size, bool evict, int previousUpdates)
-                    {
-                        double sum = 0, max = 0;
-                        for (int round = 1; round <= rounds; round++)
-                        {
-                            // The first 200 paths are hot. Scroll to each untouched LRU batch before timing.
-                            int index = evict ? updates + (round - 1) * size : 0;
-                            if (evict)
-                            {
-                                window.Paths.ScrollIntoView(window.Paths.Items[index + size - 1]);
-                                Pump();
-                                window.Paths.ScrollIntoView(window.Paths.Items[index]);
-                                Pump();
-                            }
-                            int value = previousUpdates + round;
-                            BinaryPrimitives.WriteInt32BigEndian(arguments.AsSpan(4), value);
-                            for (int i = index; i < index + size; i++)
-                            {
-                                if (evict) names[i] = $"/avatar/parameters/New{i:D4}";
-                                router.Traffic.Record(port, 1, names[i], arguments);
-                            }
-                            double elapsed = MeasureRefresh();
-                            CheckVisibleRow(index, names[index], value, evict ? 1 : value + 1);
-                            sum += elapsed;
-                            max = Math.Max(max, elapsed);
-                        }
-                        Console.WriteLine($"  {size} {(evict ? "evictions" : "updates")} x {rounds}: mean={sum / rounds:F2} ms max={max:F2} ms");
-                    }
-                    MeasureBatch(updates, false, 0);
-                    MeasureBatch(50, false, rounds);
-                    MeasureBatch(50, true, 0);
-                }
-                finally { window.Close(); }
+                long start = Stopwatch.GetTimestamp();
+                window.RefreshMonitor();
+                window.MainRoot.UpdateLayout();
+                await Idle();
+                return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             }
+            void CheckVisibleRow(int index, string name, int value, int expectedCount)
+            {
+                var cells = Cells(table, index);
+                Check(table.Items.Count == paths && table.Items[index] is PathRow path && path.Path == name && path.Count == expectedCount &&
+                    cells[0].Text == name && cells[1].Text == value.ToString() && cells[2].Text == expectedCount.ToString(),
+                    "UI benchmark did not render the expected path, value and count");
+            }
+            double initial = await MeasureRefresh();
+            CheckVisibleRow(0, names[0], 0, 1);
+            Console.WriteLine($"WinUI: {paths} initial={initial:F2} ms (refresh, binding and layout/render dispatch)");
+            async Task MeasureBatch(int size, bool evict, int previousUpdates)
+            {
+                double sum = 0, max = 0;
+                for (int round = 1; round <= rounds; round++)
+                {
+                    // The first 200 paths are hot. Scroll to each untouched LRU batch before timing.
+                    int index = evict ? updates + (round - 1) * size : 0;
+                    if (evict)
+                    {
+                        table.ScrollIntoView(table.Items[index], Microsoft.UI.Xaml.Controls.ScrollIntoViewAlignment.Leading);
+                        await Until(() => RowVisible(table, index), "Eviction batch did not scroll into view");
+                    }
+                    int value = previousUpdates + round;
+                    BinaryPrimitives.WriteInt32BigEndian(arguments.AsSpan(4), value);
+                    for (int i = index; i < index + size; i++)
+                    {
+                        if (evict) names[i] = $"/avatar/parameters/New{i:D4}";
+                        router.Traffic.Record(port, 1, names[i], arguments);
+                    }
+                    double elapsed = await MeasureRefresh();
+                    CheckVisibleRow(index, names[index], value, evict ? 1 : value + 1);
+                    sum += elapsed;
+                    max = Math.Max(max, elapsed);
+                }
+                Console.WriteLine($"  {size} {(evict ? "evictions" : "updates")} x {rounds}: mean={sum / rounds:F2} ms max={max:F2} ms");
+            }
+            await MeasureBatch(updates, false, 0);
+            await MeasureBatch(50, false, rounds);
+            await MeasureBatch(50, true, 0);
+            return 0;
         }
-        finally { directory.Delete(recursive: true); }
+        finally
+        {
+            window.ExitApplication();
+            directory.Delete(recursive: true);
+        }
     }
 }

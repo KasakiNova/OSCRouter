@@ -115,12 +115,12 @@ sealed class Router : IDisposable
         lock (listeners) editing = false;
     }
 
-    public void UpdatePreferences(bool? darkMode, bool closeToTray, bool useGpuRendering, string file)
+    public void UpdatePreferences(bool? darkMode, bool closeToTray, string file)
     {
         BeginEdit();
         try
         {
-            var next = routes.WithPreferences(darkMode, closeToTray, useGpuRendering);
+            var next = routes.WithPreferences(darkMode, closeToTray);
             next.Settings.Save(file);
             lock (listeners)
             {

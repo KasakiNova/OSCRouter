@@ -114,7 +114,6 @@ record Settings(Input[] Inputs, Target Main, Rule[] Copies, Dictionary<string, i
     // Missing or null uses the Windows app mode, including configurations from older versions.
     public bool? DarkMode { get; init; }
     public bool CloseToTray { get; init; }
-    public bool UseGpuRendering { get; init; } = true;
     const int CurrentVersion = 1;
     public int SchemaVersion => CurrentVersion;
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
@@ -200,9 +199,9 @@ sealed record Routes
     public readonly SocketAddress Main;
     public readonly (SocketAddress Address, (int Port, Func<string, bool> Matches)[] Rules)[] Copies;
 
-    public Routes WithPreferences(bool? darkMode, bool closeToTray, bool useGpuRendering) => this with
+    public Routes WithPreferences(bool? darkMode, bool closeToTray) => this with
     {
-        Settings = Settings with { DarkMode = darkMode, CloseToTray = closeToTray, UseGpuRendering = useGpuRendering }
+        Settings = Settings with { DarkMode = darkMode, CloseToTray = closeToTray }
     };
 
     public Routes Update(Settings settings, LocalNetwork? network)
@@ -247,7 +246,7 @@ sealed record Routes
             {
                 var ep = g.First().Endpoint;
                 if (ep.Port == main.Port && (ep.Address.Equals(main.Address) || Network.IsLocal(ep.Address) && Network.IsLocal(main.Address)))
-                    throw new ArgumentException("VRChat 已收到主路消息，请选择不同的复制目标。");
+                    throw new ArgumentException("复制目标不能与 OSC 目标相同。");
                 return (ep.Serialize(), g.Select(item => (item.Rule.InputPort, item.Rule.Compile())).ToArray());
             }).ToArray();
     }

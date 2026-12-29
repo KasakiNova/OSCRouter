@@ -3,7 +3,9 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Windows;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace OscRouter;
 
@@ -18,12 +20,24 @@ public partial class App : Application
     bool ownsInstance;
     string? file;
 
-    public App() : this(AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)) { }
+    readonly DispatcherQueue queue = DispatcherQueue.GetForCurrentThread();
+    readonly bool manual;
+    int pending;
+    internal bool RestorePending => Volatile.Read(ref pending) != 0;
+    internal MainWindow? MainWindow { get; private set; }
+    internal int ExitCode { get; private set; }
+
+    // Bundled WinUI files are extracted to a cache, but portable settings belong next to the EXE.
+    public App() : this(Environment.ProcessPath is string path && !Path.GetFileName(path).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)
+        ? Path.GetDirectoryName(path)! : AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)) { }
+
+    internal App(bool manual) : this() => this.manual = manual;
 
     internal App(string programDirectory, string localDirectory)
     {
         this.programDirectory = programDirectory;
         this.localDirectory = localDirectory;
+        InitializeComponent();
     }
 
     bool Acquire(string path)
@@ -38,48 +52,82 @@ public partial class App : Application
         return ownsInstance;
     }
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
-        base.OnStartup(e);
-        DispatcherUnhandledException += (_, error) =>
+        if (manual) return;
+        UnhandledException += (_, error) =>
         {
             Log(error.Exception);
             error.Handled = true;
-            Shutdown(1);
+            ExitCode = Environment.ExitCode = 1;
+            MainWindow?.ExitApplication();
+            Exit();
         };
         AppDomain.CurrentDomain.UnhandledException += Fatal;
         TaskScheduler.UnobservedTaskException += Unobserved;
+        Window? startup = null;
+        async Task<bool> Prompt(string title, string message, string? primary = null)
+        {
+            if (startup == null)
+            {
+                var root = new Grid { Background = (Microsoft.UI.Xaml.Media.Brush)Resources["SolidBackgroundFillColorBaseBrush"] };
+                startup = new Window { Title = "OSC 路由器", Content = root };
+                MainWindow.SizeWindow(startup, 570, 390);
+                var loaded = new TaskCompletionSource();
+                root.Loaded += (_, _) => loaded.TrySetResult();
+                startup.Activate();
+                await loaded.Task;
+            }
+            var dialog = Dialogs.Message(title, message, primary);
+            dialog.XamlRoot = startup.Content.XamlRoot;
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        }
         try
         {
             var location = ConfigLocation.Resolve(programDirectory, localDirectory);
             file = location.FileName;
             try
             {
-                if (!Acquire(file)) { Shutdown(); return; }
+                if (!Acquire(file)) return;
             }
             catch (UnauthorizedAccessException)
             {
-                MessageBox.Show("无法访问单实例通知。请检查是否已在其他账户或不同权限下启动，关闭已有实例后重试。",
-                    "OSC 路由器", MessageBoxButton.OK, MessageBoxImage.Warning);
-                Shutdown(1);
+                await Prompt("无法访问单实例通知", "请检查是否已在其他账户或不同权限下启动，关闭已有实例后重试。");
+                ExitCode = 1;
                 return;
             }
             location.Migrate();
-            router = location.OpenRouter(message => MessageBox.Show(
-                $"配置无法读取：{message}\n{file}\n\n备份损坏的配置并恢复默认设置？选择“否”将保留原文件并退出。",
-                "OSC 路由器", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
-            if (router == null) { Shutdown(1); return; }
-            var window = new MainWindow(router, file);
-            MainWindow = window;
-            window.Show();
+            router = await location.OpenRouterAsync(message => Prompt("配置无法读取",
+                $"{message}\n{file}\n\n备份损坏的配置并恢复默认设置？取消将保留原文件并退出。", "备份并恢复"));
+            if (router == null) { ExitCode = 1; return; }
+            MainWindow = new MainWindow(router, file);
+            MainWindow.Closed += (_, _) => Cleanup();
+            MainWindow.Activate();
             activation = ThreadPool.RegisterWaitForSingleObject(wake!, (_, _) =>
-                Dispatcher.InvokeAsync(() => { if (MainWindow == window) window.RestoreWindow(); }), null, Timeout.Infinite, false);
+            {
+                if (Interlocked.Exchange(ref pending, 1) != 0) return;
+                if (!queue.TryEnqueue(() =>
+                {
+                    Interlocked.Exchange(ref pending, 0);
+                    MainWindow?.RestoreWindow();
+                })) Interlocked.Exchange(ref pending, 0);
+            }, null, Timeout.Infinite, false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or
                                   ArgumentException or NotSupportedException or SocketException or NetworkInformationException)
         {
-            MessageBox.Show($"无法启动 OSC 路由器：{ex.Message}\n配置：{file}", "OSC 路由器", MessageBoxButton.OK, MessageBoxImage.Error);
-            Shutdown(1);
+            await Prompt("无法启动 OSC 路由器", $"{ex.Message}\n配置：{file}");
+            ExitCode = 1;
+        }
+        finally
+        {
+            startup?.Close();
+            if (MainWindow == null)
+            {
+                Cleanup();
+                Environment.ExitCode = ExitCode;
+                Exit();
+            }
         }
     }
 
@@ -109,28 +157,30 @@ public partial class App : Application
         e.SetObserved();
     }
 
-    internal void Fatal(object sender, UnhandledExceptionEventArgs e)
+    internal void Fatal(object sender, System.UnhandledExceptionEventArgs e)
     {
         try
         {
             if (e.ExceptionObject is Exception error) Log(error);
-            if (Dispatcher.HasShutdownStarted) return;
-            Dispatcher.Invoke(() =>
+            if (queue.HasThreadAccess) MainWindow?.Tray.Dispose();
+            else
             {
-                if (MainWindow is MainWindow window) window.Tray.Dispose();
-            }, System.Windows.Threading.DispatcherPriority.Send, CancellationToken.None, TimeSpan.FromSeconds(1));
-        }
-        catch (Exception cleanup) when (cleanup is TimeoutException or OperationCanceledException or InvalidOperationException)
-        {
-            Log(cleanup);
+                var done = new TaskCompletionSource();
+                if (queue.TryEnqueue(DispatcherQueuePriority.High, () =>
+                {
+                    MainWindow?.Tray.Dispose();
+                    done.TrySetResult();
+                }) && !done.Task.Wait(TimeSpan.FromSeconds(1))) Log(new TimeoutException());
+            }
         }
         finally { StopRouter(); }
     }
 
     void StopRouter() => Interlocked.Exchange(ref router, null)?.Dispose();
 
-    protected override void OnExit(ExitEventArgs e)
+    void Cleanup()
     {
+        MainWindow = null;
         AppDomain.CurrentDomain.UnhandledException -= Fatal;
         TaskScheduler.UnobservedTaskException -= Unobserved;
         activation?.Unregister(null);
@@ -140,7 +190,6 @@ public partial class App : Application
             if (ownsInstance) instance!.ReleaseMutex();
             instance?.Dispose();
             wake?.Dispose();
-            base.OnExit(e);
         }
     }
 }

@@ -1,8 +1,7 @@
-# .NET and WPF build output
+# .NET and WinUI build output
 [Bb]in/
 [Oo]bj/
 TestResults/
-*_wpftmp.csproj
 /dist/
 
 # Local settings and atomic save files

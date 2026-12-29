@@ -52,12 +52,12 @@ internal readonly record struct ConfigLocation(string FileName, string? Import =
         }
     }
 
-    public Router? OpenRouter(Func<string, bool> confirmReset)
+    public async Task<Router?> OpenRouterAsync(Func<string, Task<bool>> confirmReset)
     {
         try { return new Router(Settings.Load(FileName)); }
         catch (Exception error) when (error is JsonException or ArgumentException)
         {
-            if (!confirmReset(error.Message)) return null;
+            if (!await confirmReset(error.Message)) return null;
             File.Move(FileName, $"{FileName}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfffffff}");
             var defaults = Settings.Load(FileName);
             defaults.Save(FileName);

@@ -304,13 +304,13 @@ public sealed class EngineChecks
         string file = Path.Combine(directory.FullName, "router.json");
         try
         {
-            router.UpdatePreferences(true, true, false, file);
+            router.UpdatePreferences(true, true, file);
             var saved = router.Settings;
-            Assert.AreEqual(config with { DarkMode = true, CloseToTray = true, UseGpuRendering = false }, saved);
+            Assert.AreEqual(config with { DarkMode = true, CloseToTray = true }, saved);
             Assert.AreEqual(true, Settings.Load(file).DarkMode);
             Assert.AreEqual(0, router.Active);
             Assert.ThrowsExactly<DirectoryNotFoundException>(() =>
-                router.UpdatePreferences(null, false, true, Path.Combine(file + ".missing", "router.json")));
+                router.UpdatePreferences(null, false, Path.Combine(file + ".missing", "router.json")));
             Assert.AreSame(saved, router.Settings);
             router.Apply(router.Settings);
             Assert.AreEqual(1, router.Active);
