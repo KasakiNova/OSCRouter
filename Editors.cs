@@ -71,6 +71,37 @@ internal partial class MainWindow
             port => Apply(Config with { Main = Config.Main with { Host = host.Text.Trim(), Port = port } }), ("IPv4 地址或 localhost", host));
     }
 
+    void ShowAbout(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Ui.FluentWindow
+        {
+            Owner = this, Title = "关于", FontFamily = FontFamily, FontSize = 14,
+            WindowBackdropType = Ui.WindowBackdropType.None,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
+            ExtendsContentIntoTitleBar = true, Width = 460, SizeToContent = SizeToContent.Height
+        };
+        var root = new StackPanel();
+        root.SetResourceReference(Panel.BackgroundProperty, "SolidBackgroundFillColorTertiaryBrush");
+        root.Children.Add(new Ui.TitleBar { Title = "关于 OSC 路由器", ShowMaximize = false, ShowMinimize = false });
+        var content = new StackPanel { Margin = new Thickness(24, 12, 24, 24) };
+        content.Children.Add(new TextBlock { Text = "OSC 路由器", FontSize = 22 });
+        content.Children.Add(new TextBlock { Text = "作者：KasakiNova", Margin = new Thickness(0, 12, 0, 0) });
+        content.Children.Add(new TextBlock
+        {
+            Text = "仓库：https://github.com/KasakiNova/OSCRouter",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0)
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = "许可证：Apache-2.0（Apache License 2.0）",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 20)
+        });
+        content.Children.Add(new Ui.Button { Content = "关闭", IsCancel = true, MinWidth = 88, HorizontalAlignment = HorizontalAlignment.Right });
+        root.Children.Add(content);
+        dialog.Content = root;
+        dialog.ShowDialog();
+    }
+
     internal static int? SuggestInputPort(Input[] inputs)
     {
         int next = inputs.Select(i => i.Port).DefaultIfEmpty(9099).Max() + 1;
