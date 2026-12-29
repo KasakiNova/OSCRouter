@@ -304,7 +304,7 @@ public sealed partial class MainWindow : Window
         Counters.Foreground = failures > 0 || dropped > 0 || errors.Count != 0 || warnings.Count != 0 ? warning : muted;
         Counters.Text = $"监听  {activePorts}/{config.Inputs.Length}    " +
             (dropped > 0 ? $"环路拦截  {dropped:N0}    " : "") +
-            $"收包  {total:N0}    VRChat 已发  {forwarded:N0}    副本  {copied:N0}    无效  {invalid:N0}    错误  {failures:N0}  {router.LastError}" +
+            $"收包  {total:N0}    OSC 主路已发  {forwarded:N0}    副本  {copied:N0}    无效  {invalid:N0}    错误  {failures:N0}  {router.LastError}" +
             (omitted > 0 ? $"    未显示或已淘汰  {omitted:N0}" : "");
         ToolTipService.SetToolTip(Counters, Counters.Text);
         if (Navigation.SelectedIndex != 0)

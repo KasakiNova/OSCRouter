@@ -246,7 +246,7 @@ sealed record Routes
             {
                 var ep = g.First().Endpoint;
                 if (ep.Port == main.Port && (ep.Address.Equals(main.Address) || Network.IsLocal(ep.Address) && Network.IsLocal(main.Address)))
-                    throw new ArgumentException("VRChat 已收到主路消息，请选择不同的复制目标。");
+                    throw new ArgumentException("复制目标不能与 OSC 目标相同。");
                 return (ep.Serialize(), g.Select(item => (item.Rule.InputPort, item.Rule.Compile())).ToArray());
             }).ToArray();
     }
