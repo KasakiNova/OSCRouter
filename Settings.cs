@@ -114,7 +114,6 @@ record Settings(Input[] Inputs, Target Main, Rule[] Copies, Dictionary<string, i
     // Missing or null uses the Windows app mode, including configurations from older versions.
     public bool? DarkMode { get; init; }
     public bool CloseToTray { get; init; }
-    public bool UseGpuRendering { get; init; } = true;
     const int CurrentVersion = 1;
     public int SchemaVersion => CurrentVersion;
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
@@ -200,9 +199,9 @@ sealed record Routes
     public readonly SocketAddress Main;
     public readonly (SocketAddress Address, (int Port, Func<string, bool> Matches)[] Rules)[] Copies;
 
-    public Routes WithPreferences(bool? darkMode, bool closeToTray, bool useGpuRendering) => this with
+    public Routes WithPreferences(bool? darkMode, bool closeToTray) => this with
     {
-        Settings = Settings with { DarkMode = darkMode, CloseToTray = closeToTray, UseGpuRendering = useGpuRendering }
+        Settings = Settings with { DarkMode = darkMode, CloseToTray = closeToTray }
     };
 
     public Routes Update(Settings settings, LocalNetwork? network)

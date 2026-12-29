@@ -336,7 +336,7 @@ public sealed class ProtocolChecks
     }
 
     [TestMethod]
-    public void MalformedVersionsRequireConsentButFutureIntegersCannotBeReset()
+    public async Task MalformedVersionsRequireConsentButFutureIntegersCannotBeReset()
     {
         var directory = NewTestDirectory();
         var location = new ConfigLocation(Path.Combine(directory.FullName, "router.json"));
@@ -347,12 +347,12 @@ public sealed class ProtocolChecks
                 var json = $$"""{"SchemaVersion":{{version}}}""";
                 File.WriteAllText(location.FileName, json);
                 Assert.Throws<JsonException>(() => Settings.Load(location.FileName));
-                Assert.IsNull(location.OpenRouter(_ => false));
+                Assert.IsNull(await location.OpenRouterAsync(_ => Task.FromResult(false)));
                 Assert.AreEqual(json, File.ReadAllText(location.FileName));
             }
             const string future = """{"SchemaVersion":123456789012345678901234567890}""";
             File.WriteAllText(location.FileName, future);
-            Assert.ThrowsExactly<NotSupportedException>(() => location.OpenRouter(_ => true));
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(() => location.OpenRouterAsync(_ => Task.FromResult(true)));
             Assert.AreEqual(future, File.ReadAllText(location.FileName));
         }
         finally { directory.Delete(true); }
@@ -372,7 +372,7 @@ public sealed class ProtocolChecks
                 var copy = rule.Replace("\"Mode\":0", $"\"Mode\":{number}");
                 File.WriteAllText(file, $$"""
                     {"Inputs":[{"Port":9001,"Lan":true},{"Port":9100}],"Main":{"Host":"127.0.0.1","Port":9000,"More":1},
-                     "Copies":[{{copy}},{{copy}}],"Trusted":{},"DarkMode":true,"Future":42}
+                     "Copies":[{{copy}},{{copy}}],"Trusted":{},"DarkMode":true,"UseGpuRendering":false,"Future":42}
                     """);
                 var config = Settings.Load(file);
                 Assert.AreEqual(mode, config.Copies.Single().Mode);
@@ -386,6 +386,7 @@ public sealed class ProtocolChecks
                 Assert.IsTrue(saved.Inputs.Single().ForwardToMain && saved.DarkMode == true);
                 Assert.AreEqual(mode, saved.Copies.Single().Mode);
                 Assert.AreEqual(42, saved.Extra!["Future"].GetInt32());
+                Assert.IsFalse(saved.Extra["UseGpuRendering"].GetBoolean());
                 Assert.AreEqual(1, saved.Main.Extra!["More"].GetInt32());
             }
             File.WriteAllText(file, """{"SchemaVersion":999}""");
