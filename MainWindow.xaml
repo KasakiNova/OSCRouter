@@ -74,6 +74,8 @@
                             <ui:Button x:Name="ThemeButton" Click="ToggleTheme" Padding="6,5" Margin="0,0,8,0"
                                 FontSize="13" HorizontalAlignment="Stretch" ToolTip="切换主题并停止跟随系统" />
                         </DockPanel>
+                        <ui:Button x:Name="AboutButton" Content="关于" HorizontalAlignment="Stretch" Margin="0,8,0,0"
+                            Click="ShowAbout" />
                     </StackPanel>
                     <ListBox x:Name="Inputs" Style="{StaticResource Rail}" AutomationProperties.Name="监听端口">
                         <ListBox.ItemTemplate>
