@@ -409,9 +409,10 @@ static partial class Checks
             var before = File.ReadAllBytes(file);
             var about = await OpenDialog(window, window.AboutButton);
             if (picture) await Capture(about, directory, "about");
-            var aboutText = (TextBlock)about.Content;
+            var aboutText = (RichTextBlock)about.Content;
             aboutText.SelectAll();
-            Check(aboutText.SelectedText.Contains("作者：KasakiNova") &&
+            Check(aboutText.SelectedText.Contains("OSC 路由器") &&
+                aboutText.SelectedText.Contains("作者：KasakiNova") &&
                 aboutText.SelectedText.Contains("https://github.com/KasakiNova/OSCRouter") &&
                 aboutText.SelectedText.Contains("Apache-2.0"), "Cannot select the complete About text");
             await CloseDialog(window);

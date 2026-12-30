@@ -33,14 +33,26 @@ public sealed partial class MainWindow
 
     async void ShowAbout(object sender, RoutedEventArgs e)
     {
-        var text = new TextBlock
+        var text = new RichTextBlock
         {
             IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap,
-            FontFamily = new FontFamily("Microsoft YaHei UI"), FontSize = 14, LineHeight = 26
+            FontFamily = new FontFamily("Microsoft YaHei UI"), FontSize = 14
         };
-        text.Inlines.Add(new Run { Text = "OSC 路由器", FontSize = 22 });
-        text.Inlines.Add(new LineBreak());
-        text.Inlines.Add(new Run { Text = "作者：KasakiNova\n仓库：https://github.com/KasakiNova/OSCRouter\n许可证：Apache-2.0（Apache License 2.0）" });
+        text.Blocks.Add(new Paragraph
+        {
+            FontSize = 22, LineHeight = 26, Margin = new Thickness(0, 0, 0, 10),
+            Inlines = { new Run { Text = "OSC 路由器" } }
+        });
+        text.Blocks.Add(new Paragraph
+        {
+            LineHeight = 24,
+            Inlines =
+            {
+                new Run { Text = "作者：KasakiNova" }, new LineBreak(),
+                new Run { Text = "仓库：https://github.com/KasakiNova/OSCRouter" }, new LineBreak(),
+                new Run { Text = "许可证：Apache-2.0（Apache License 2.0）" }
+            }
+        });
         await ShowDialog(new ContentDialog { Title = "关于", Content = text, CloseButtonText = "关闭" });
     }
 }
