@@ -62,6 +62,10 @@ dotnet publish OscRouter.csproj -c Release -p:PublishProfile=SingleFile
 dotnet test Checks/Checks.csproj -c Release
 ```
 
+## 赞助
+
+如果 OSCRouter 对你有帮助，欢迎通过 [爱发电 · KasakiNova](https://afdian.com/a/KasakiNova) 支持作者继续开发和维护。
+
 ## 许可证
 
 本项目使用 [Apache License 2.0](LICENCE)。
