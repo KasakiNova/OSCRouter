@@ -603,8 +603,6 @@ public sealed class EngineChecks
             Expect(main, mixed);
             if (!bridge.Poll(100000, SelectMode.SelectRead)) break;
             Expect(bridge, Bundle(i, echo));
-            long start = Stopwatch.GetTimestamp();
-            while (Stopwatch.GetTimestamp() - start < Stopwatch.Frequency / 200) Thread.SpinWait(10);
         }
         Assert.AreEqual(1L, router.LoopDrops);
         Assert.AreEqual(router.Received, router.Forwarded);
