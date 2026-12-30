@@ -25,17 +25,34 @@ sealed partial class PortItem(Input input) : INotifyPropertyChanged
         StatusBrush = color;
         PropertyChanged?.Invoke(this, new(string.Empty));
     }
-}
 
+    public override string ToString()
+    {
+        var status = string.IsNullOrEmpty(Status) ? "转发" : Status;
+        return $"端口 {Port}（{Scope}，{status}）";
+    }
+}
 sealed partial record RuleItem(Rule Rule)
 {
     public string Scope => Rule.InputPort == 0 ? "全部端口" : Rule.InputPort.ToString();
     public string Mode => Rule.Mode.ToString();
     public string Path => Rule.Path;
     public string Output => Rule.Output.ToString();
-}
 
-sealed partial record TrustItem(string Path, int Port);
+    public override string ToString()
+    {
+        var path = string.IsNullOrEmpty(Path) ? "未指定路径" : Path;
+        return $"规则 {Scope}：{path} → {Output}（{Mode}）";
+    }
+}
+sealed partial record TrustItem(string Path, int Port)
+{
+    public override string ToString()
+    {
+        var path = string.IsNullOrEmpty(Path) ? "未指定路径" : Path;
+        return $"信任路径：{path}（端口 {Port}）";
+    }
+}
 
 sealed partial class PathRow : INotifyPropertyChanged
 {
@@ -69,5 +86,13 @@ sealed partial class PathRow : INotifyPropertyChanged
         }
         if (stateChanged) notify(this, StateChanged);
         if (colorChanged) notify(this, ColorChanged);
+    }
+
+    public override string ToString()
+    {
+        var path = string.IsNullOrEmpty(Path) ? "未指定路径" : Path;
+        var value = string.IsNullOrEmpty(Value) ? "空" : Value;
+        var state = string.IsNullOrEmpty(State) ? "未知" : State;
+        return $"路径 {path}（值：{value}，状态：{state}）";
     }
 }

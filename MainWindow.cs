@@ -146,9 +146,10 @@ public sealed partial class MainWindow : Window
     }
 
     void UpdateTheme()
-    {
-        ThemeLabel.Text = IsDark ? "切换浅色" : "切换深色";
-        ThemeIcon.Glyph = IsDark ? "\uE706" : "\uE708";
+{
+    ThemeLabel.Text = IsDark ? "切换浅色" : "切换深色";
+    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ThemeButton, ThemeLabel.Text);
+    ThemeIcon.Glyph = IsDark ? "\uE706" : "\uE708";
         var bar = AppWindow.TitleBar;
         bar.ButtonForegroundColor = IsDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
         bar.ButtonBackgroundColor = bar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
