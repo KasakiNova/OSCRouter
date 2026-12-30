@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     readonly UISettings preferences = new();
     readonly List<PathRow> rows = [];
+    MenuFlyout? pathMenu;
     PortItem[] ports = [];
     int? displayedPort;
     Settings Config => router.Settings;
@@ -42,6 +43,8 @@ public sealed partial class MainWindow : Window
         this.router = router;
         this.file = file;
         InitializeComponent();
+        Paths.ContextRequested += ShowPathContextMenu;
+        Paths.ContextCanceled += (_, _) => pathMenu?.Hide();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleRegion);
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Router.ico"));
@@ -479,6 +482,41 @@ public sealed partial class MainWindow : Window
         if (path == null) return;
         var trusted = new Dictionary<string, int>(Config.Trusted);
         if (trusted.Remove(path)) Apply(Config with { Trusted = trusted });
+    }
+    void ShowPathContextMenu(UIElement sender, ContextRequestedEventArgs e)
+    {
+        bool positioned = e.TryGetPosition(Paths, out var point);
+        DependencyObject? source = e.OriginalSource as DependencyObject;
+        while (source != null && source is not ListViewItem) source = VisualTreeHelper.GetParent(source);
+        var container = source as ListViewItem;
+        var row = container == null ? positioned ? null : Selected : Paths.ItemFromContainer(container) as PathRow;
+        if (row == null) return;
+
+        Paths.SelectedItem = row;
+        UpdateActions();
+        int trusted = Config.Trusted.GetValueOrDefault(row.Path);
+        int? inputPort = SelectedInput?.Port;
+        string path = row.Path;
+        bool expectedTrusted = trusted != 0;
+        var menu = pathMenu ??= new MenuFlyout();
+        var item = new MenuFlyoutItem
+        {
+            Text = expectedTrusted ? "取消信任路径" : "信任路径",
+            IsEnabled = expectedTrusted || TrustButton.IsEnabled
+        };
+        item.Click += (_, args) =>
+        {
+            if (Selected?.Path != path || SelectedInput?.Port != inputPort ||
+                Config.Trusted.GetValueOrDefault(path) != trusted) return;
+            if (expectedTrusted) Untrust(path);
+            else Trust(this, args);
+        };
+        menu.Items.Clear();
+        menu.Items.Add(item);
+        if (positioned) menu.ShowAt(Paths, point);
+        else if (container != null) menu.ShowAt(container);
+        else menu.ShowAt(Paths);
+        e.Handled = true;
     }
     async void CopySelected(object sender, RoutedEventArgs e) => await EditRule(null, Selected?.Path);
     async void NewRule(object sender, RoutedEventArgs e) => await EditRule(null, null);
