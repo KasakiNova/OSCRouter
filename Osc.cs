@@ -133,7 +133,10 @@ sealed class Osc
             {
                 int bytes = BinaryPrimitives.ReadInt32BigEndian(data);
                 if (bytes < 0 || bytes > data.Length - 4) return false;
-                size += (bytes + 3) & ~3;
+                int padded = (bytes + 3) & ~3;
+                if (padded > data.Length - 4 ||
+                    data.Slice(4 + bytes, padded - bytes).ContainsAnyExcept((byte)0)) return false;
+                size += padded;
             }
             if (tag is 's' or 'S' && !Utf8.IsValid(data[..end])) return false;
             if (text != null && text.Length <= PreviewLength)

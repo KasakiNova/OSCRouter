@@ -121,6 +121,28 @@ public sealed class ProtocolChecks
     }
 
     [TestMethod]
+    public void BlobPaddingMustBeZeroAndRollbackNestedBundles()
+    {
+        static byte[] Blob(byte[] payload, int padding) =>
+            [.. StringBytes(",b"), .. Number(payload.Length), .. payload, .. new byte[padding]];
+
+        Assert.IsTrue(Osc.Arguments(Blob(new byte[] { 0x10, 0xA1, 0x00, 0xFF }, 0), null));
+        Assert.IsTrue(Osc.Arguments(Blob(new byte[] { 0x10 }, 3), null));
+        Assert.IsTrue(Osc.Arguments(Blob(new byte[] { 0x10, 0xA1 }, 2), null));
+        Assert.IsTrue(Osc.Arguments(Blob(new byte[] { 0x10, 0xA1, 0x00 }, 1), null));
+
+        Assert.IsFalse(Osc.Arguments([.. StringBytes(",b"), .. Number(1), 0xAA, 0xBB, 0x00, 0x00], null));
+        Assert.IsFalse(Osc.Arguments([.. StringBytes(",b"), .. Number(4)], null));
+
+        byte[] invalidBlob = [.. StringBytes("/x"), .. StringBytes(",b"), .. Number(1), 0xAA, 0xBB, 0x00, 0x00];
+        var packet = Bundle(1, Packet("/a", 1), Bundle(2, Packet("/b", 2), invalidBlob));
+        List<Message> messages = [];
+
+        Assert.IsFalse(new Osc().Parse(packet, messages));
+        Assert.AreEqual(0, messages.Count);
+    }
+
+    [TestMethod]
     public void PreviewOnlyTruncatesAtScalarBoundariesAndUsesInvariantNumbers()
     {
         static string Preview(string value)
